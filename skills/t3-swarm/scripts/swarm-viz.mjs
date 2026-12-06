@@ -107,7 +107,7 @@ const q = {
            json_extract(payload_json, '$.modelSelection.model') AS model,
            json_extract(payload_json, '$.startedAt') AS started_at
     FROM orchestration_v2_projection_runs WHERE thread_id = ? ORDER BY ordinal DESC LIMIT 1`),
-  // Only small extracted fields leave SQLite; command output and tool results stay behind.
+  // Read the brief fields used by the viewer and model metadata from delegation results.
   itemsAfter: db.prepare(`
     SELECT ${itemCols()} FROM orchestration_v2_projection_turn_items
     WHERE thread_id = ? AND ordinal > ? ORDER BY ordinal`),
@@ -127,7 +127,8 @@ function itemCols() {
     CASE WHEN type = 'subagent' THEN substr(${j("$.prompt")}, 1, 20000) END AS promptHead,
     CASE WHEN type = 'dynamic_tool' THEN ${j("$.input.target.environmentId")} END AS toolEnv,
     CASE WHEN type = 'dynamic_tool' THEN ${j("$.input.target.model")} END AS toolModel,
-    CASE WHEN type = 'dynamic_tool' THEN substr(${j("$.output.content")}, 1, 400) END AS toolOut,
+    CASE WHEN type = 'dynamic_tool' AND (${j("$.toolName")} LIKE '%delegate_task' OR ${j("$.toolName")} LIKE '%task_status')
+      THEN coalesce(${j("$.output.structuredContent")}, ${j("$.output.content")}, ${j("$.output[0].text")}, ${j("$.output")}) END AS taskResult,
     coalesce(${j("$.environmentId")}, ${j("$.target.environmentId")}, ${j("$.childEnvironmentId")}) AS environmentId,
     ${j("$.senderThreadId")} AS senderThreadId, ${j("$.inputIntent")} AS inputIntent,
     ${j("$.createdBy")} AS createdBy, ${j("$.outcome")} AS outcome,
@@ -161,8 +162,7 @@ const nodes = new Map(); // threadId -> node
 const itemsByThread = new Map(); // threadId -> { maxOrdinal, open: Map<id, status>, items: [] }
 const subagentToThread = new Map(); // subagent node id (= ledger taskId) -> child threadId
 const childInfo = new Map(); // child threadId -> what its parent's subagent item says about it
-const taskEnv = new Map(); // delegated task id -> the environment the Lead's delegate_task sent it to
-const taskModel = new Map(); // delegated task id -> the model the parent's delegate_task asked for
+const taskTargets = new Map(); // task id -> linked environment and model reported by T3
 const envLabels = new Map(); // linked T3 environment id -> its label (the machine name you gave it)
 function readEnvLabels() {
   try {
@@ -227,7 +227,7 @@ function bareCmd(t) {
   return c || String(t || "");
 }
 const clip = (s, n) => (s ? (s.length > n ? s.slice(0, n - 1) + "…" : s) : null); // keeps newlines, for the detail pane
-const toolShort = (t) => String(t || "").replace(/^mcp__t3-code__/, "").replace(/^mcp__([^_]+(?:_[^_]+)*)__/, "$1:");
+const toolShort = (t) => String(t || "").replace(/^(?:mcp__t3[-_]code(?:[-_]direct)?__|t3-code(?:-direct)?\.)/, "").replace(/^mcp__([^_]+(?:_[^_]+)*)__/, "$1:");
 
 /** Turn one item (new or changed) into node state + events. */
 function absorbItem(it, isNewItem, prevStatus) {
@@ -265,10 +265,10 @@ function absorbItem(it, isNewItem, prevStatus) {
     // (delegated to another machine), this is all we can show for it.
     if (childId) childInfo.set(childId, {
       parentId: it.threadId, title: it.title, status: it.status, provider: it.providerInstanceId,
-      model: (it.subagentId && taskModel.get(it.subagentId)) || null,
+      taskId: it.subagentId,
       // the brief the parent sent says the role, even when the child's own thread is elsewhere
       role: /\[SWARM ROLE: LEAD\]/.test(it.promptHead || "") ? "lead" : /\[SWARM ROLE: WORKER\]/.test(it.promptHead || "") ? "worker" : null,
-      environmentId: it.remoteEnv || it.environmentId || (it.subagentId && taskEnv.get(it.subagentId)) || null,
+      environmentId: it.remoteEnv || it.environmentId || null,
       machineLabel: it.remoteLabel || null, prompt: it.promptHead || null, result: it.resultHead || null, startedAt: it.startedAt, completedAt: it.completedAt,
     });
     if (TERMINAL.has(it.status) && it.status !== prevStatus && childId) {
@@ -280,17 +280,22 @@ function absorbItem(it, isNewItem, prevStatus) {
     }
   }
 
-  // --- where a delegate went: the delegate_task call names target.environmentId/model; its result names the taskId
-  if (it.type === "dynamic_tool" && toolShort(it.toolName) === "delegate_task" && it.toolOut) {
-    const tid = String(it.toolOut).match(/"taskId"\s*:\s*"([^"]+)"/)?.[1];
-    if (tid && it.toolEnv) taskEnv.set(tid, it.toolEnv);
-    if (tid && it.toolModel) taskModel.set(tid, it.toolModel);
-  }
-
   // --- communication: parent checking on / waiting for / messaging a child
-  if (it.type === "dynamic_tool" && isNewItem) {
+  if (it.type === "dynamic_tool") {
     const tn = toolShort(it.toolName);
-    if (["task_status", "t3_thread_read", "t3_thread_wait", "task_cancel", "t3_thread_interrupt"].includes(tn) && it.toolTarget) {
+    if ((tn === "delegate_task" || tn === "task_status") && it.taskResult) {
+      const result = safeJson(it.taskResult);
+      const taskId = result?.taskId || String(it.taskResult).match(/"taskId"\s*:\s*"([^"]+)"/)?.[1];
+      if (taskId) {
+        const prior = taskTargets.get(taskId);
+        taskTargets.set(taskId, {
+          environmentId: it.toolEnv || prior?.environmentId,
+          model: result?.model || it.toolModel || prior?.model,
+          executedModel: result?.executedModel || prior?.executedModel,
+        });
+      }
+    }
+    if (isNewItem && ["task_status", "t3_thread_read", "t3_thread_wait", "task_cancel", "t3_thread_interrupt"].includes(tn) && it.toolTarget) {
       const target = nodes.has(it.toolTarget) ? it.toolTarget : subagentToThread.get(it.toolTarget);
       if (target && nodes.has(target)) {
         out.push(pushEvent({ key: `poll:${it.id}`, ts: it.startedAt || ts, kind: tn.startsWith("task_cancel") || tn.endsWith("interrupt") ? "cancel" : "poll", from: it.threadId, to: target, label: tn }));
@@ -581,16 +586,20 @@ function tick() {
       if (existing && !existing.remote) continue;
       if (!existing && q.thread.get(cid)) continue; // local thread outside this tree's lineage index; skip
       const n = existing || { id: cid, recent: [], brief: null, lastText: null, toolCalls: 0, commands: 0, activity: null };
+      const target = taskTargets.get(c.taskId);
+      const environmentId = c.environmentId || target?.environmentId;
       const lastText = c.result || n.lastText || null;
       const brief = n.brief || (c.prompt ? briefBody(c.prompt) : null);
       const activity = lastText
         ? { kind: "say", text: short(lastText, 120), status: c.status, ts: c.completedAt || c.startedAt }
         : n.activity;
       Object.assign(n, {
-        remote: true, machine: (c.environmentId && envLabels.get(c.environmentId)) || c.machineLabel || c.environmentId || null,
+        remote: true, machine: envLabels.get(environmentId) || c.machineLabel || environmentId || null,
         brief, lastText, activity,
         parentId: c.parentId, title: c.title || "Subagent",
-        role: c.role || (n.role === "agent" || !n.role ? "worker" : n.role), provider: c.provider || null, model: c.model || n.model || null, createdAt: c.startedAt,
+        role: c.role || (n.role === "agent" || !n.role ? "worker" : n.role), provider: c.provider || null,
+        model: target?.executedModel || target?.model || null, modelSelected: !!target?.model && !target.executedModel,
+        createdAt: c.startedAt,
         run: { ordinal: 1, status: c.status === "running" ? "running" : c.status, startedAt: c.startedAt, completedAt: c.completedAt },
       });
       nodes.set(cid, n);
@@ -598,7 +607,7 @@ function tick() {
   });
   // A child that runs on another machine but is mirrored here still gets that machine's name.
   for (const n of nodes.values()) {
-    const env = !n.remote && n.taskId && taskEnv.get(n.taskId);
+    const env = !n.remote && taskTargets.get(n.taskId)?.environmentId;
     if (env) n.machine = envLabels.get(env) || env;
   }
   computeStatuses();
@@ -644,7 +653,7 @@ function liteNode(n) {
     id: n.id, parentId: n.parentId, title: n.title, role: n.role, provider: n.provider, model: n.model, effort: n.effort,
     status: n.status, createdAt: n.createdAt, run: n.run, activity: n.activity, toolCalls: n.toolCalls, commands: n.commands,
     ledgerLabel: n.ledgerLabel ?? null, tier: n.tier ?? null, ledgerState: n.ledgerState ?? null,
-    remote: !!n.remote, machine: n.machine ?? null, stream: n.stream ?? null,
+    remote: !!n.remote, machine: n.machine ?? null, stream: n.stream ?? null, modelSelected: !!n.modelSelected,
   };
 }
 function meta() {

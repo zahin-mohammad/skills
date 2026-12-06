@@ -152,7 +152,7 @@ body.inspecting #inspector{transform:none}
 #inspector .dhead{display:flex;gap:10px;align-items:flex-start}
 #inspector h3{margin:0 0 6px;font-size:13.5px;flex:1;min-width:0;line-height:1.35}
 #inspector .kv{font:11px/1.6 var(--mono);color:var(--mute)}
-#inspector .kv b{font-weight:500;color:var(--fg)}
+#inspector .kv b{font-weight:500;color:var(--fg);overflow-wrap:anywhere}
 #inspector .sec{font-size:11px;text-transform:uppercase;letter-spacing:.05em;color:var(--faint);margin:14px 0 6px}
 #inspector pre{white-space:pre-wrap;word-break:break-word;font:11.5px/1.5 var(--mono);background:var(--card);border:1px solid var(--line);border-radius:8px;padding:8px 10px;margin:0;max-height:220px;overflow:auto}
 #inspector .now{font:12px/1.5 var(--mono);background:var(--card);border:1px solid color-mix(in srgb,var(--work) 40%,var(--line));border-radius:8px;padding:8px 10px;white-space:pre-wrap;word-break:break-word}
@@ -218,7 +218,6 @@ const setText = (e, t) => { if (e.textContent !== t) e.textContent = t; };
 const fmtT = (iso) => iso ? new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }) : "";
 const fmtHM = (iso) => iso ? new Date(iso).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) : "";
 function dur(ms) { if (!(ms >= 0)) return ""; const s = Math.floor(ms / 1000); if (s < 60) return s + "s"; const m = Math.floor(s / 60); if (m < 60) return m + "m " + (s % 60) + "s"; return Math.floor(m / 60) + "h " + (m % 60) + "m"; }
-const modelShort = (m) => String(m || "").replace(/^claude-/, "").replace(/-(\d+)-(\d+)$/, " $1.$2");
 const clip = (t, n) => { t = String(t || "").replace(/\s+/g, " ").trim(); return t.length > n ? t.slice(0, n - 1) + "…" : t; };
 function nameOf(id) {
   if (id === "you") return "You";
@@ -361,7 +360,7 @@ function cardContent(id) {
   const a = n.activity;
   return {
     cls: shownStatus, role: n.role === "coordinator" ? "coord" : n.role === "lead" && n.stream ? "lead · " + n.stream : n.role, roleCls: n.role, name: nm, where: n.machine ? n.machine : n.remote ? "remote" : "",
-    meta: [modelShort(n.model) || n.provider, n.effort, shownStatus + (since ? " " + since : ""), calls ? calls + " calls" : ""].filter(Boolean).join(" · "),
+    meta: [n.model || "Model unavailable", n.effort, shownStatus + (since ? " " + since : ""), calls ? calls + " calls" : ""].filter(Boolean).join(" · "),
     actMark: a ? (a.kind === "cmd" ? "$ " : a.kind === "tool" ? "⚙ " : a.kind === "say" ? "“ " : "· ") : "", act: a ? a.text : n.remote ? "details live on " + (n.machine || "another machine") : "",
     far: n.role === "lead" && n.stream ? `${n.stream} lead` : n.role === "coordinator" ? "Coordinator" : "", // zoomed-out label
   };
@@ -384,6 +383,7 @@ function paintCard(id, c) {
   if ((c.name.dataset.far || "") !== (k.far || "")) { if (k.far) c.name.dataset.far = k.far; else delete c.name.dataset.far; }
   c.where.hidden = !k.where; setText(c.where, k.where || "");
   setText(c.meta, k.meta || "");
+  c.meta.title = k.meta || "";
   const actText = (k.actMark || "") + "\u0000" + (k.act || "");
   if (c.actKey !== actText) { c.actKey = actText; c.act.replaceChildren(...(k.actMark ? [el("b", null, k.actMark)] : []), document.createTextNode(k.act || "")); }
   c.e.setAttribute("aria-label", `${k.name}. ${k.meta || ""}`);
@@ -754,7 +754,8 @@ function renderInspector() {
   const r = n.run;
   const shownSt = S.ended && (n.status === "working" || n.status === "delegating") ? "done" : n.status;
   kv("status", shownSt + (!S.ended && r?.status === "running" ? " for " + dur(Date.now() - Date.parse(r.startedAt)) : r?.completedAt ? " · finished " + fmtHM(r.completedAt) : S.ended && S.endedAt ? " · finished " + fmtHM(S.endedAt) : ""));
-  kv("model", [n.provider, n.model, n.effort].filter(Boolean).join(" · ")); kv("machine", n.machine || (n.remote ? "another machine" : "this machine"));
+  kv("model", n.model ? n.model + (n.remote && n.modelSelected ? " (selected)" : "") : "Unavailable");
+  kv("provider", n.provider); kv("effort", n.effort); kv("machine", n.machine || (n.remote ? "another machine" : "this machine"));
   kv("role", n.role); kv("tier", n.tier); kv("ledger", n.ledgerState); kv("calls", (n.commands || 0) + " commands · " + (n.toolCalls || 0) + " tool calls");
   const parts = [head, kvs];
   if (n.activity) { parts.push(el("div", "sec", n.status === "working" ? "Right now" : "Last step")); parts.push(el("div", "now", (n.activity.kind === "cmd" ? "$ " : "") + n.activity.text)); }
