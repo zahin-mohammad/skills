@@ -279,8 +279,10 @@ export function judgeRun({ workers, landed, lastLandedAt, now = Date.now(), sinc
   const unverified = by("unverified");
   const sinceLanding = lastLandedAt ? mins(now - lastLandedAt) : null;
   const landQuiet = sinceLanding === null || sinceLanding >= landStallMinutes;
+  // One dead worker hides behind others' commits, so an unverified worker quiet this long stalls the run too.
+  const longQuiet = unverified.filter((w) => w.quietMinutes >= landStallMinutes);
   let verdict;
-  if (stalled.length) verdict = "STALLED";
+  if (stalled.length || longQuiet.length) verdict = "STALLED";
   else if (landed.length) verdict = "PROGRESS";
   else if (active.length) verdict = "WORKING";
   else if (landQuiet) verdict = "STALLED";
@@ -299,13 +301,17 @@ export function judgeRun({ workers, landed, lastLandedAt, now = Date.now(), sinc
   if (stalled.length) update.push(`STALLED: ${stalled.map((w) => `${name(w)} quiet ${w.quietMinutes} min, no live job`).join("; ")}.`);
   if (unverified.length) update.push(`Unverified (no commit or readable change for ${stallMinutes}+ min): ${unverified.map((w) => `${name(w)} ${w.quietMinutes} min`).join("; ")}.`);
   if (!workers.length) update.push("No worker in flight.");
-  if (verdict === "STALLED" && !stalled.length) update.push(`STALLED: nothing landed for ${sinceLanding ?? "?"}+ min and nothing is provably running.`);
+  if (longQuiet.length) update.push(`STALLED: ${longQuiet.map((w) => `${name(w)} quiet ${w.quietMinutes} min with nothing readable`).join("; ")}.`);
+  else if (verdict === "STALLED" && !stalled.length) update.push(`STALLED: nothing landed for ${sinceLanding ?? "?"}+ min and nothing is provably running.`);
 
   const suspects = [...stalled, ...unverified];
-  const prod = verdict === "STALLED"
-    ? `Watchdog: ${suspects.length ? `${suspects.map((w) => `worker ${name(w)}${w.thread ? ` [thread ${w.thread}]` : ""} has been quiet ${w.quietMinutes} min`).join("; ")}` : `nothing has landed on the run's branches for ${sinceLanding ?? "?"}+ min`}. Read each quiet worker's thread (t3_thread_read, view "activity", limit 5). No tool call in ${stallMinutes} min means it is stuck: task_cancel it, salvage its branch (it pushes WIP), report it blocked with --slot, and re-dispatch a finishing pass. Then fill any free wave slot. Reply here in one line with what you did.`
+  // Prod only about workers: with none in flight, a quiet run may be the Lead running a long gate itself, so
+  // the caller checks the Lead's own activity instead (leadCheck).
+  const prod = verdict === "STALLED" && suspects.length
+    ? `Watchdog: ${suspects.map((w) => `worker ${name(w)}${w.thread ? ` [thread ${w.thread}]` : ""} has been quiet ${w.quietMinutes} min`).join("; ")}. Read each quiet worker's thread (t3_thread_read, view "activity", limit 5). No tool call in ${stallMinutes} min means it is stuck: task_cancel it, salvage its branch (it pushes WIP), report it blocked with --slot, and re-dispatch a finishing pass. Then fill any free wave slot. Reply here in one line with what you did.`
     : null;
-  return { verdict, update, ...(prod ? { prod } : {}), counts: { active: active.length, stalled: stalled.length, unverified: unverified.length, landed: landed.length }, ...(sinceLanding !== null ? { minutesSinceLastLanding: sinceLanding } : {}) };
+  const leadCheck = verdict === "STALLED" && !suspects.length;
+  return { verdict, update, ...(prod ? { prod } : {}), ...(leadCheck ? { leadCheck: true } : {}), counts: { active: active.length, stalled: stalled.length, unverified: unverified.length, landed: landed.length }, ...(sinceLanding !== null ? { minutesSinceLastLanding: sinceLanding } : {}) };
 }
 
 /** The prompt of the Lead's own 15-minute self-wake (bound to the Lead's thread). */

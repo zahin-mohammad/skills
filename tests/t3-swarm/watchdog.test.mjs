@@ -78,6 +78,17 @@ test('judgeRun: never "no change": it reports what landed, what runs, and a STAL
 
   const silent = judgeRun({ workers: [], landed: [], lastLandedAt: now - 60 * MIN, now, sinceMs: since });
   assert.equal(silent.verdict, 'STALLED', 'nothing landed for 45+ min and nothing running is a stall');
+  assert.equal(silent.prod, undefined, 'no worker to name: the caller checks the Lead instead');
+  assert.equal(silent.leadCheck, true);
+
+  // One dead box worker must not hide behind others' commits.
+  const dead = { slot: 'dead0001', model: 'p:m3', environment: 'box-1', state: 'unverified', quietMinutes: 60 };
+  const hidden = judgeRun({ workers: [active, dead], landed, lastLandedAt: now - 3 * MIN, now, sinceMs: since });
+  assert.equal(hidden.verdict, 'STALLED');
+  assert.match(hidden.prod, /dead0001/);
+  assert.ok(!hidden.update.some((l) => /nothing landed/i.test(l)), 'commits did land');
+  const young = judgeRun({ workers: [active, { ...dead, quietMinutes: 25 }], landed, lastLandedAt: now - 3 * MIN, now, sinceMs: since });
+  assert.equal(young.verdict, 'PROGRESS', "the Lead's own 20-minute check handles it first");
   const integrating = judgeRun({ workers: [], landed: [], lastLandedAt: now - 10 * MIN, now, sinceMs: since });
   assert.equal(integrating.verdict, 'IDLE');
   for (const j of [progress, working, st, silent, integrating]) assert.ok(!j.update.some((l) => /no change/i.test(l)));
@@ -231,7 +242,8 @@ test('the status check-in prompt runs the watchdog, posts output every tick and 
   assert.match(prompt, /node "\/s\/swarm.mjs" watchdog --run 2026-12-01T19-57-00-demo-abcd --since 30m --config "\/c.json"/);
   assert.match(prompt, /Never post "no change"/);
   assert.match(prompt, /STALLED/);
-  assert.match(prompt, /`prod` text with one `t3_thread_send`/);
+  assert.match(prompt, /with a `prod`, send it to the Lead in one `t3_thread_send`/);
+  assert.match(prompt, /`leadCheck`/);
   assert.doesNotMatch(prompt, /post nothing/);
 });
 

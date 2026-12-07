@@ -112,7 +112,7 @@ const WAVE_TTL_MS = 2 * 3_600_000;
 // flags it for a week, so a stale config entry costs one refused dispatch instead of dozens.
 const UNAVAILABLE_HOURS = 24;
 const UNAVAILABLE_MEMORY_MS = 7 * 86_400_000;
-const NOT_ADVERTISED_RE = /not advertised|unknown model|model (?:is )?not (?:found|available|supported)|unsupported model|no such model|isn't available|is not available/i;
+const NOT_ADVERTISED_RE = /not advertised|(?:unknown|unsupported|invalid) model|no such model|model\b[^.;]{0,60}\b(?:is not|isn't|not) (?:found|available|supported|offered)/i;
 const STALE_RUN_MS = 24 * 3_600_000;
 
 // The optional user quota hook (~/.t3/swarm/hooks.mjs). Its failures never block a pick (fail open, so
@@ -3794,8 +3794,10 @@ function watchRun(config, runId) {
   }
   const wts = repo ? localWorktrees(repo) : {};
 
-  // Evidence per worker
+  // Evidence per worker. Box probes stop after one failure per box and a total budget, so a tick stays short.
   const localDirs = [];
+  const probeFailed = new Set();
+  const PROBE_BUDGET_MS = 60_000;
   for (const w of workers) {
     const ev = { jobs: [] };
     if (repo && w.branch) {
@@ -3815,13 +3817,18 @@ function watchRun(config, runId) {
       }
     } else if (w.branch && !w.readOnly) {
       const argv = cfg.boxProbe[w.environment] || cfg.boxProbe["*"];
-      if (argv) {
+      if (argv && probeFailed.has(w.environment)) warnings.push(`skipped the box probe for ${w.slot}: ${w.environment} didn't answer.`);
+      else if (argv && Date.now() - now > PROBE_BUDGET_MS) warnings.push(`skipped the box probe for ${w.slot}: probes used their time budget.`);
+      else if (argv) {
         const dir = `${routerWorktreeRoot(w.environment)}/${w.branch}`;
         const p = probeBox(argv, dir, { lookbackMinutes: Math.max(240, Math.ceil((now - Date.parse(w.pickedAt || now)) / 60_000) + 5) });
         if (p.ok) {
           Object.assign(ev, { lastChangeAt: p.lastChangeAt, headAt: p.headAt, jobs: p.jobs, worktreeReadable: true });
           if (p.noDir) w.note = "its worktree doesn't exist on the box yet";
-        } else warnings.push(`box probe for ${w.environment} failed (${p.error}): judged ${w.slot} by origin only.`);
+        } else {
+          probeFailed.add(w.environment);
+          warnings.push(`box probe for ${w.environment} failed (${p.error}): judged ${w.slot} by origin only.`);
+        }
       }
     }
     w._ev = ev;

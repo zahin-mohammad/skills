@@ -63,6 +63,10 @@ test('report --outcome unavailable (or blocked with a not-advertised reason) kee
     const p = f.swOk('pick-worker', 'balanced:medium');
     assert.notEqual(p.model, 'gemini-4-argon');
   }
+  // A blocker that isn't about the model stays a plain blocked outcome.
+  const sdk = f.swOk('report', '--model', 'claudeAgent:claude-sonnet-5-5', '--outcome', 'blocked', '--reason', 'the Android SDK is not available on this box');
+  assert.equal(sdk.outcome, 'blocked');
+  assert.equal(f.readHealth().cooldowns['claudeAgent:claude-sonnet-5-5'], undefined);
   const again = f.swOk('report', '--model', 'antigravity:gemini-4-argon', '--outcome', 'unavailable');
   assert.match(again.next, /t3-swarm-setup/);
   const doc = f.swOk('doctor');
