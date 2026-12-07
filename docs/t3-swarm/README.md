@@ -118,22 +118,27 @@ If your subscriptions differ in size, tell the router. Each billing bucket gets 
 - Weights balance the **number of tasks**, not tokens: a Lead session or an Opus task uses far more quota than a Haiku task. When a big bucket is in cooldown, part of its share moves to the others.
 - `doctor` prints every entry's weight and rejects weight keys that match no configured bucket, so a typo can't silently leave a bucket at weight 1.
 
-### Periodic status updates (optional)
+### Watchdog and status updates
 
-For long Mode 2 runs, you can have the Coordinator post automatic progress updates and a rough ETA on a T3 interval schedule (off by default):
+T3 wakes a Lead only when a worker returns, so a worker that hangs or dies quietly would go unnoticed. Two checks look for it, both running `swarm.mjs watchdog`:
+
+- **The Lead's own self-wake** (every 15 minutes, armed with `watchdog arm` once its first worker is out). It lists workers that are `stalled` (no commit, file change or live process for 20 minutes) or `unverified`, and the Lead cancels, salvages and re-dispatches them.
+- **The Coordinator's status check-in** (every 30 minutes). Each tick posts what landed since the last tick and what is running, never "no change". On `STALLED` (a stalled worker, or nothing landed for 45 minutes with nothing running) it says so and prods the Lead once. It is the backstop if the Lead never armed its wake or died.
 
 ```json
 {
-  "statusUpdates": {
-    "enabled": true,
-    "intervalMinutes": 15
+  "statusUpdates": { "enabled": true, "intervalMinutes": 30 },
+  "watchdog": {
+    "stallMinutes": 20,
+    "landStallMinutes": 45,
+    "boxProbe": { "my-box": ["/path/to/run-on-box", "my-box"] }
   }
 }
 ```
 
-- When enabled (or when you ask for periodic updates on a single run), the Coordinator creates a thread-bound T3 `schedule_task` right after launching the Lead (falling back to `swarm.mjs status-schedule` over T3 Code's ACP MCP CLI bridge on harnesses that omit `schedule_task` from MCP tool declarations) and deletes it as soon as the run finishes, escalates, or is cancelled.
-- **Zero extra process on the Lead or workers:** On each tick, the Coordinator reads `STATE.md` and `t3_thread_read` on the active Lead thread (plus `t3_thread_list` for worker running/completed counts when needed) without interrupting a busy Lead or burning flagship Lead quota. Short runs that finish before the first interval never trigger an update at all.
-- Never used in Mode 1, and ignored in repo `.t3-swarm.json` overrides.
+- The watchdog reads progress from output: the run's branches on `origin`, each local worker's worktree, and, with `boxProbe`, file changes and live processes in a box worker's worktree. `boxProbe` is any command that runs one shell command on that box (for example an ssh wrapper); the watchdog appends a short POSIX script that needs GNU `find` and `/proc` (Linux). Without it, box workers are judged by the WIP commits they push.
+- The Lead records each dispatch (`dispatched --slot <waveSlot> --thread <childThreadId>`) so the watchdog knows each worker's thread and branch; runs without records fall back to the in-flight picks.
+- The check-in is a thread-bound T3 `schedule_task` (or `swarm.mjs status-schedule create` over T3 Code's ACP MCP CLI bridge on harnesses that omit `schedule_task`), deleted when the run finishes, escalates or is cancelled. Not used in Mode 1, and ignored in repo `.t3-swarm.json` overrides.
 
 ### Several Leads in one run (workstreams)
 
@@ -278,6 +283,16 @@ node "$SCRIPT" cooldown codex --until 2026-11-24T08:00:00Z --reason "plan limit"
 node "$SCRIPT" cooldown claudeAgent:claude-fable-5-2 7d --reason "weekly model cap"  # one model
 node "$SCRIPT" cooldown 'antigravity:claude-*' 1h42m --broad                        # quota group (quote globs)
 node "$SCRIPT" clear-cooldown codex
+
+# A dispatch T3 refused (model not advertised): keep that model out for 24 h
+node "$SCRIPT" report --model antigravity:gemini-x --outcome unavailable --slot <waveSlot>
+# Check config models against saved orchestrator_capabilities output
+node "$SCRIPT" doctor --capabilities caps.json
+
+# Watchdog: record a dispatch, check the run, arm the Lead's 15-minute self-wake
+node "$SCRIPT" dispatched --slot <waveSlot> --thread <childThreadId> --branch <branch>
+node "$SCRIPT" watchdog --run <runId> --since 30m
+node "$SCRIPT" watchdog arm --run <runId>
 
 # Archive a run once its ledger says Status: COMPLETE (--force for an abandoned run)
 node "$SCRIPT" finish <run-id>
