@@ -35,6 +35,30 @@ import {
   writeScheduleMeta,
   removeScheduleMeta,
 } from "./swarm-schedule.mjs";
+import {
+  DEFAULT_STALL_MINUTES,
+  DEFAULT_LAND_STALL_MINUTES,
+  DEFAULT_SINCE_MINUTES,
+  DEFAULT_WATCHDOG_EVERY_MS,
+  readWorkerRecords,
+  updateWorkerRecords,
+  findRunForSlot,
+  routerWorkerBranch,
+  ledgerRowsBySlot,
+  gitRoot,
+  fetchRun,
+  refTimes,
+  runRefs,
+  landedSince,
+  lastLanded,
+  localWorktrees,
+  worktreeActivity,
+  localJobs,
+  probeBox,
+  classifyWorker,
+  judgeRun,
+  buildWatchdogPrompt,
+} from "./swarm-watch.mjs";
 import { probedProviders, probeEnabled, probeSource, readUsage, exhaustion, exhaustedWindows, groupsFor, summarize as summarizeUsage } from "./swarm-usage.mjs";
 
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
@@ -70,6 +94,8 @@ const KNOWN_COMMANDS = new Set([
   "report",
   "clear-outcomes",
   "status-schedule",
+  "dispatched",
+  "watchdog",
 ]);
 const DEFAULT_BUCKET_ALIASES = {
   "openai-codex": "codex",
@@ -82,6 +108,11 @@ const HEALTH_LOCK_TIMEOUT_MS = Number(process.env.T3_SWARM_LOCK_TIMEOUT_MS) > 0 
 const DEFAULT_QUOTA_SKIP_HOURS = 4;
 const LEAD_AUTO_FAILOVER_MS = 5 * 60_000; // a Lead that hits quota this soon after dispatch did no real work
 const WAVE_TTL_MS = 2 * 3_600_000;
+// A model the provider doesn't advertise (T3 refused the dispatch) stays out of picks this long, and doctor
+// flags it for a week, so a stale config entry costs one refused dispatch instead of dozens.
+const UNAVAILABLE_HOURS = 24;
+const UNAVAILABLE_MEMORY_MS = 7 * 86_400_000;
+const NOT_ADVERTISED_RE = /not advertised|(?:unknown|unsupported|invalid) model|no such model|model\b[^.;]{0,60}\b(?:is not|isn't|not) (?:found|available|supported|offered)/i;
 const STALE_RUN_MS = 24 * 3_600_000;
 
 // The optional user quota hook (~/.t3/swarm/hooks.mjs). Its failures never block a pick (fail open, so
@@ -216,6 +247,7 @@ function loadHealthLocked() {
   health.outcomes = isObj(health.outcomes) ? health.outcomes : {};
   health.recentQuotaErrors = isObj(health.recentQuotaErrors) ? health.recentQuotaErrors : {};
   health.activeWaves = isObj(health.activeWaves) ? health.activeWaves : {};
+  health.unavailable = isObj(health.unavailable) ? health.unavailable : {};
 
   const now = Date.now();
   let mutated = false;
@@ -242,6 +274,12 @@ function loadHealthLocked() {
   for (const [runId, pick] of Object.entries(health.leadPicks)) {
     if (!pick?.at || now - Date.parse(pick.at) > MAX_COOLDOWN_MINUTES * 60_000) {
       delete health.leadPicks[runId];
+      mutated = true;
+    }
+  }
+  for (const [id, u] of Object.entries(health.unavailable)) {
+    if (!u?.at || now - Date.parse(u.at) > UNAVAILABLE_MEMORY_MS) {
+      delete health.unavailable[id];
       mutated = true;
     }
   }
@@ -763,7 +801,7 @@ function buildTarget(config, entry, depth) {
 }
 
 // Flags that never take a value, so `--force-wave fast:low` keeps fast:low as a positional.
-const BOOLEAN_FLAGS = new Set(["force-wave", "read-only", "force", "delete-remote-branch", "help", "broad"]);
+const BOOLEAN_FLAGS = new Set(["force-wave", "read-only", "force", "delete-remote-branch", "help", "broad", "no-fetch"]);
 function parseFlags(argv) {
   const positional = [];
   const flags = {};
@@ -933,6 +971,7 @@ function validateConfig(config) {
   }
 
   validateWeights(config, errors, warnings);
+  validateWatchdog(config, errors);
   validateStatusUpdates(config, errors, warnings);
   validateBoxes(config, errors, warnings);
   validateViewer(config, errors);
@@ -1030,6 +1069,7 @@ function resolveStatusUpdates(config, runId = null) {
     ...(runId
       ? {
           cli: `node "${SCRIPT_PATH}" status-schedule create --run ${runId} --lead "<Lead's childThreadId>" --every-ms ${everyMs}`,
+          prompt: `node "${SCRIPT_PATH}" status-schedule prompt --run ${runId} --lead "<Lead's childThreadId>" --every-ms ${everyMs}`,
         }
       : {}),
   };
@@ -1064,6 +1104,21 @@ function validateStatusUpdates(config, errors, warnings) {
     warnings.push(
       "statusUpdates.intervalMinutes is set without statusUpdates.enabled: true; status updates stay off until enabled is true."
     );
+  }
+}
+
+function validateWatchdog(config, errors) {
+  const w = config.watchdog;
+  if (w === undefined) return;
+  if (!w || typeof w !== "object" || Array.isArray(w)) return errors.push("`watchdog` must be an object.");
+  for (const k of ["stallMinutes", "landStallMinutes", "everyMs"]) {
+    if (w[k] !== undefined && !(Number.isFinite(w[k]) && w[k] > 0)) errors.push(`watchdog.${k} must be a positive number.`);
+  }
+  if (w.boxProbe !== undefined) {
+    if (!w.boxProbe || typeof w.boxProbe !== "object" || Array.isArray(w.boxProbe)) return errors.push("watchdog.boxProbe must map a box label (or \"*\") to an argv array.");
+    for (const [label, argv] of Object.entries(w.boxProbe)) {
+      if (!Array.isArray(argv) || !argv.length || !argv.every((a) => typeof a === "string" && a)) errors.push(`watchdog.boxProbe.${label} must be a non-empty array of strings (a command that runs one shell command on that box).`);
+    }
   }
 }
 
@@ -1206,10 +1261,12 @@ async function selectOneWorker(config, health, tier, depth, avoidSet, excludeSet
     return { ok: false, error: `No workers configured for tier "${tier}".` };
   }
   if (eligible.length === 0) {
+    const other = VALID_TIERS.filter((t) => t !== tier && (config.workers?.[t] || []).length);
     return {
       ok: false,
       error: `No eligible worker for ${tier}:${depth}.`,
       skipped,
+      hint: `Pick another tier or depth (${other.map((t) => `${t}:${depth}`).join(", ") || "none configured"}) rather than retrying this one; a model T3 refused to dispatch is reported --outcome unavailable and stays out for ${UNAVAILABLE_HOURS} h.`,
     };
   }
   weighEligible(config, health, eligible, avoidSet);
@@ -1841,6 +1898,28 @@ async function planManualCooldown(config, affects, untilMs) {
   }
   // An exhausted group blocks its models until its reset; otherwise the key lasts until the latest cap.
   const blocking = perGroup.filter((x) => x.exhausted);
+  // Some groups out, some with quota: one key over all of them would hold the healthy groups until the
+  // exhausted group's reset (an Antigravity Gemini cap hid its Claude models for days that way). Split it:
+  // one provider:model cooldown per model in an exhausted group, and nothing for the rest.
+  if (blocking.length && blocking.length < perGroup.length) {
+    const outGroups = new Map(blocking.map((x) => [x.group, x.untilMs]));
+    const cool = [];
+    const spared = [];
+    for (const a of affects) {
+      const gs = groupsFor(snap, a.model).filter((g) => outGroups.has(g.name));
+      if (gs.length) cool.push({ id: `${a.provider}:${a.model}`, group: gs.map((g) => g.name).join(" + "), untilMs: Math.min(Math.max(...gs.map((g) => outGroups.get(g.name))), Date.now() + MAX_COOLDOWN_MINUTES * 60_000) });
+      else spared.push({ id: `${a.provider}:${a.model}`, group: groupsFor(snap, a.model).map((g) => g.name).join(" + ") });
+    }
+    return {
+      untilMs: Math.max(...cool.map((c) => c.untilMs)),
+      split: { cool, spared },
+      source: probeSource(providers[0]),
+      usage: {
+        source: probeSource(providers[0]),
+        groups: perGroup.map((x) => ({ group: x.group, exhausted: x.exhausted, until: new Date(x.untilMs).toISOString() })),
+      },
+    };
+  }
   const finalMs = Math.min(Math.max(...(blocking.length ? blocking : perGroup).map((x) => x.untilMs)), Date.now() + MAX_COOLDOWN_MINUTES * 60_000);
   return {
     untilMs: finalMs,
@@ -1852,6 +1931,16 @@ async function planManualCooldown(config, affects, untilMs) {
       ...(finalMs !== untilMs ? { requestedUntil: new Date(untilMs).toISOString() } : {}),
     },
   };
+}
+
+// Providers whose models sit in separate quota groups, by model id. A key that covers models from two of a
+// provider's groups blocks healthy models whenever only one group ran out.
+const SPLIT_QUOTA_GROUPS = { antigravity: (model) => (/^gemini/i.test(model) ? "gemini" : "claude-gpt") };
+function mixesQuotaGroups(affects) {
+  for (const [provider, groupOf] of Object.entries(SPLIT_QUOTA_GROUPS)) {
+    if (new Set(affects.filter((a) => a.provider === provider && a.model).map((a) => groupOf(a.model))).size > 1) return true;
+  }
+  return false;
 }
 
 // A quota error on one model: cool down that model only (the narrowest key) until the reset, and remember
@@ -1993,6 +2082,52 @@ function deleteRemoteBranches(runId, baseBranch) {
 
 // The worker brief, verbatim: every worker task starts with it, then the scoped part. Returned with each
 // pick so the delegating agent copies text it just read instead of retyping (and shortening) the file.
+// doctor --capabilities <file|->: orchestrator_capabilities output (one result, or a JSON array of results).
+// A result made with `search` lists only matches, so wrap it as { "search": "<term>", ...result }: it then only
+// confirms models. A model is notAdvertised only when an unsearched result lists its provider's full catalog
+// (no omittedModels) without it; otherwise it is `unverified` with the search to run.
+function readCapabilities(src) {
+  try {
+    const raw = src === "-" || src === true ? fs.readFileSync(0, "utf8") : fs.readFileSync(String(src), "utf8");
+    const parsed = JSON.parse(raw);
+    return { docs: Array.isArray(parsed) ? parsed : [parsed] };
+  } catch (err) {
+    return { error: `couldn't read orchestrator_capabilities JSON (${err.message})` };
+  }
+}
+function checkCapabilities(config, { docs, error }) {
+  if (error) return { error };
+  const providersIn = (doc) => (Array.isArray(doc?.providers) ? doc.providers : Array.isArray(doc?.result?.providers) ? doc.result.providers : []);
+  const res = { advertised: [], notAdvertised: [], unverified: [], providerUnavailable: [] };
+  const seen = new Set();
+  for (const { entry } of configuredEntries(config)) {
+    const id = entryId(entry);
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const listed = [];
+    let complete = false;
+    let found = false;
+    let hit = false;
+    for (const doc of docs) {
+      const partial = typeof doc?.search === "string";
+      const p = providersIn(doc).find((x) => x?.providerInstanceId === entry.provider);
+      if (!p) continue;
+      found = true;
+      listed.push(p);
+      const ids = (p.models || []).map((m) => (typeof m === "string" ? m : m?.id));
+      if (ids.includes(entry.model)) hit = true;
+      if (!partial && !(Number(p.omittedModels) > 0)) complete = true;
+    }
+    if (!found) { res.unverified.push({ id, provider: entry.provider, why: "provider not in the capabilities given" }); continue; }
+    const cannot = listed.find((p) => p.canRunChildTask === false);
+    if (cannot) { res.providerUnavailable.push({ id, provider: entry.provider, why: `can't run child tasks${cannot.constraints?.length ? ` (${cannot.constraints.join("; ")})` : ""}` }); continue; }
+    if (hit) res.advertised.push(id);
+    else if (complete) res.notAdvertised.push({ id, provider: entry.provider, model: entry.model });
+    else res.unverified.push({ id, provider: entry.provider, why: "the provider's list is partial", confirm: `orchestrator_capabilities { search: "${entry.model}" }` });
+  }
+  return res;
+}
+
 function readWorkerBrief() {
   try { return fs.readFileSync(path.join(REFERENCES_DIR, "worker-brief.md"), "utf8").trimEnd() + "\n"; } catch { return null; }
 }
@@ -2038,12 +2173,25 @@ Commands:
                                            records the error and a cooldown until --reset)
   pick-worker <tier[:depth]> [--avoid b]   Pick one worker by quota weight (and, with boxes, where it runs)
   pick-workers <spec>... [--avoid b]       Pick a wave of workers in one call (spread over the run's boxes, if any)
-  report --model <provider:model> --outcome done|blocked|quota [--run id] [--stream s] [--slot waveSlot]
+  dispatched --slot <waveSlot> --thread <childThreadId> [--branch b] [--worktree p] [--task id]
+                                           Record a dispatched worker so the watchdog can find its thread,
+                                           branch and worktree (run after each delegate_task)
+  watchdog [check] --run <id> [--since 30m|ISO] [--stall <min>] [--repo <path>] [--no-fetch]
+                                           Read-only: what landed since --since, which workers are active,
+                                           stalled (quiet --stall min, no live job) or unverified; verdict
+                                           PROGRESS|WORKING|IDLE|STALLED, update lines and a prod for the Lead
+  watchdog arm|disarm --run <id> [--scheduled-task <id>] [--every-ms <ms>]
+                                           The Lead's 15-minute self-wake (schedule_task bound to its thread)
+  report --model <provider:model> --outcome done|blocked|quota|unavailable [--run id] [--stream s] [--slot waveSlot]
          [--reset <dur|ISO>] [--reason "..."]
                                            Record a delegate's outcome (health.outcomes + history.jsonl) and free
                                            its wave slot. quota: cooldown on that model until --reset, a recent
                                            quota error on its bucket, and, if it was the run's Lead dispatched
-                                           under 5 minutes ago, the next Lead pick (turn credit returned)
+                                           under 5 minutes ago, the next Lead pick (turn credit returned).
+                                           unavailable: T3 refused the dispatch (model not advertised): that
+                                           model is skipped for 24 h and doctor flags it
+  doctor [--capabilities <file|->]         With orchestrator_capabilities JSON, flags config models the
+                                           provider doesn't advertise
   clear-outcomes [<provider:model>]        Reset outcome stats (and the weight decay they cause)
   post <run-id> --from <stream> [--to s|all] [--kind k] [--paths "a,b"] "text"
                                            Post to the run's board: claim|release|contract|ack|ask|answer|note|done.
@@ -2051,12 +2199,14 @@ Commands:
                                            A contract needs --owner <stream|all> (who implements it); an ack
                                            names it ("#4 ok"); --replaces <n> supersedes contract #n.
   board <run-id> [--since n] [--for s]     Read the board: posts, who holds which paths, open asks, contracts
-  cooldown <key> [duration] [--until t] [--broad]
+  cooldown <key> [duration] [--until t] [--broad] [--reason "..."] [--force]
                                            Put a key in cooldown (default: defaults.cooldownMinutes); a key
-                                           that blocks more than one model is refused without --broad
+                                           that blocks more than one model is refused without --broad. On a
+                                           probed provider, a key over an exhausted and a healthy quota group
+                                           cools only the exhausted group's models (--force keeps the key)
   clear-cooldown <key|all>                 Clear cooldown(s)
   boxes register|show --run <id> ['<json>']  Record or show a run's boxes (from the user's box skill + T3)
-  status-schedule create|update|delete|list [--run <id>] [--lead <id|s=id,...>] [--every-ms <ms>] [--id <taskId>]
+  status-schedule create|update|delete|list|prompt [--run <id>] [--lead <id|s=id,...>] [--every-ms <ms>] [--id <taskId>]
                                            Manage T3 interval status check-ins via the ACP MCP CLI bridge
                                            (fallback when a harness drops the schedule_task MCP tool)
 
@@ -2187,6 +2337,21 @@ load then; prefer Mode 1 or solo.
     // A manual cooldown on probed models follows the provider's numbers too: an exhausted group is cooled until
     // its real reset, and one with quota left is never held past its next refresh.
     const usagePlan = loaded.ok && !key.startsWith("env:") ? await planManualCooldown(loaded.config, affects, untilMs) : null;
+    // Antigravity's Gemini and Claude/GPT groups have separate limits. Without a probe to tell which ran out,
+    // a key over both is refused: name the group ('antigravity:gemini-*'), or --force when the owner says so.
+    if (!usagePlan && !flags.force && mixesQuotaGroups(affects)) {
+      out(
+        {
+          ok: false,
+          status: "spans_quota_groups",
+          error: `"${key}" covers Antigravity models in separate quota groups (Gemini; Claude and GPT), and no usage probe says which ran out. Cool down the group that failed: 'antigravity:gemini-*' or 'antigravity:claude-*' (with --broad), or one model. Add --force only when the owner wants every Antigravity model held.`,
+          affects,
+        },
+        1
+      );
+      return;
+    }
+    const split = usagePlan?.split && !flags.force ? usagePlan.split : null;
     if (usagePlan) {
       untilMs = usagePlan.untilMs;
       minutes = Math.max(1, Math.ceil((untilMs - Date.now()) / 60_000));
@@ -2195,13 +2360,27 @@ load then; prefer Mode 1 or solo.
     if (key.startsWith("env:") && activeLease(router(), currentRun())) {
       warnings.push(`This run's boxes are routed by t3-box-router: also record it there (done --slot <id> --outcome unreachable, or report ${key.slice(4)} unreachable), or the router keeps placing work on ${key.slice(4)}.`);
     }
+    const reason = typeof flags.reason === "string" && flags.reason.trim() ? flags.reason.trim() : "manual cooldown (no --reason)";
+    if (flags.broad === true && !(typeof flags.reason === "string" && flags.reason.trim())) {
+      warnings.push("A --broad cooldown without --reason: say why (the quota error, or the owner's instruction). Cooldowns are for quota errors; to keep work off a provider, use --exclude on picks or its weight.");
+    }
+    if (split) {
+      warnings.push(`${usagePlan.source} shows ${split.spared.length} of these models in a quota group with quota left, so "${key}" was not saved: only the ${split.cool.length} model(s) in the exhausted group were cooled down. Add --force to hold every model anyway.`);
+    }
     const res = await withHealth(async (health) => {
-      health.cooldowns[key] = {
-        until: new Date(untilMs).toISOString(),
-        minutes,
-        reason: typeof flags.reason === "string" ? flags.reason : "quota_or_rate_limit",
-        setAt: new Date().toISOString(),
-      };
+      const setAt = new Date().toISOString();
+      if (split) {
+        for (const c of split.cool) {
+          health.cooldowns[c.id] = { until: new Date(c.untilMs).toISOString(), minutes: Math.max(1, Math.ceil((c.untilMs - Date.now()) / 60_000)), reason: `${reason} [${c.group} exhausted]`, setAt };
+        }
+      } else {
+        health.cooldowns[key] = {
+          until: new Date(untilMs).toISOString(),
+          minutes,
+          reason,
+          setAt,
+        };
+      }
       let leadCheck = {};
       if (loaded.ok) {
         const depth = loaded.config.defaults?.leadDepth || "high";
@@ -2224,7 +2403,9 @@ load then; prefer Mode 1 or solo.
         payload: {
           ok: true,
           key,
-          cooldown: health.cooldowns[key],
+          ...(split
+            ? { saved: false, split: { cooled: split.cool.map((c) => ({ key: c.id, group: c.group, until: new Date(c.untilMs).toISOString() })), spared: split.spared } }
+            : { cooldown: health.cooldowns[key] }),
           affects,
           ...(usagePlan ? { usage: usagePlan.usage } : {}),
           ...leadCheck,
@@ -2407,12 +2588,12 @@ load then; prefer Mode 1 or solo.
 
   if (cmd === "status-schedule") {
     const sub = positional[1];
-    if (!sub || !["create", "update", "delete", "list"].includes(sub)) {
+    if (!sub || !["create", "update", "delete", "list", "prompt"].includes(sub)) {
       out(
         {
           ok: false,
           error:
-            "Usage: swarm.mjs status-schedule <create|update|delete|list> [--run <runId>] [--lead <id|stream=id,...>] [--every-ms <ms>] [--title \"...\"] [--prompt \"...\"] [--id <scheduledTaskId>] [--enabled true|false]",
+            "Usage: swarm.mjs status-schedule <create|update|delete|list|prompt> [--run <runId>] [--lead <id|stream=id,...>] [--every-ms <ms>] [--title \"...\"] [--prompt \"...\"] [--id <scheduledTaskId>] [--enabled true|false]",
         },
         1
       );
@@ -2469,6 +2650,20 @@ load then; prefer Mode 1 or solo.
         ? runStreams(runId).map((name) => ({ name, statePath: streamLedgerPath(runId, name) }))
         : [];
 
+    // The tick prompt alone, for a Coordinator that calls schedule_task itself.
+    if (sub === "prompt") {
+      const cfgP = loadConfig(flags.config);
+      const su = cfgP.ok ? resolveStatusUpdates(cfgP.config) : {};
+      const everyMs = Number(flags["every-ms"]) > 0 ? Number(flags["every-ms"]) : su.everyMs || DEFAULT_STATUS_UPDATE_MINUTES * 60_000;
+      out({
+        ok: true,
+        title: `Swarm status: ${runId ? slugFromRunId(runId) : "run"}`,
+        everyMs,
+        prompt: buildStatusPrompt({ runId, statePath, leads, streamLedgers, scriptPath: SCRIPT_PATH, configPath: cfgP.ok ? cfgP.configPath : null, everyMs }),
+      });
+      return;
+    }
+
     if (sub === "create") {
       let defaultEveryMs = DEFAULT_STATUS_UPDATE_MINUTES * 60_000;
       const loadedCfg = loadConfig(flags.config);
@@ -2491,6 +2686,9 @@ load then; prefer Mode 1 or solo.
           statePath: statePath && fs.existsSync(statePath) ? statePath : statePath,
           leads,
           streamLedgers,
+          scriptPath: SCRIPT_PATH,
+          configPath: loadedCfg.ok ? loadedCfg.configPath : null,
+          everyMs: everyCheck.everyMs,
         });
       const bindToCurrentThread = flags.bind === "false" ? false : true;
       const payload = {
@@ -2556,11 +2754,15 @@ load then; prefer Mode 1 or solo.
     if (typeof flags.prompt === "string" && flags.prompt.trim()) {
       payload.prompt = flags.prompt.trim();
     } else if (leads.length) {
+      const updCfg = loadConfig(flags.config);
       payload.prompt = buildStatusPrompt({
         runId: runId || existing?.runId || null,
         statePath,
         leads,
         streamLedgers,
+        scriptPath: SCRIPT_PATH,
+        configPath: updCfg.ok ? updCfg.configPath : null,
+        everyMs: Number(flags["every-ms"]) > 0 ? Number(flags["every-ms"]) : existing?.everyMs || 30 * 60_000,
       });
     }
     if (flags["every-ms"] !== undefined) {
@@ -2636,6 +2838,7 @@ load then; prefer Mode 1 or solo.
     const runIdOf = path.basename(fileName, ".md");
     const baseBranch = fs.readFileSync(src, "utf8").match(/\*\*Git Base:\*\* `([^`@]+)@/)?.[1] || null;
     const viewerStopped = stopViewer(runIdOf);
+    const leadWatchdog = readWorkerRecords(RUNS_DIR, runIdOf).leadWatchdog;
     const scheduleStop = stopStatusSchedule(runIdOf);
     // The run's boxes, so the Coordinator lets them go through the box skill that brought them up.
     const runBoxes = readLease(runIdOf)?.machines || [];
@@ -2674,6 +2877,7 @@ load then; prefer Mode 1 or solo.
       ...(companions.length ? { companions } : {}),
       ...(streamStatuses.length ? { streams: streamStatuses } : {}),
       ...(viewerStopped !== null ? { viewerStopped } : {}),
+      ...(leadWatchdog?.scheduledTaskId ? { pendingWatchdogDelete: { scheduledTaskId: leadWatchdog.scheduledTaskId, hint: "The Lead didn't disarm its watchdog: call delete_scheduled_task with this scheduledTaskId." } } : {}),
       ...(scheduleStop?.deleted === true
         ? { scheduleDeleted: true, scheduledTaskId: scheduleStop.scheduledTaskId }
         : scheduleStop
@@ -2765,6 +2969,13 @@ load then; prefer Mode 1 or solo.
       const unmatched = configuredEntries(config).filter(({ entry }) => entry.provider === provider && snap.ok && !groupsFor(snap, entry.model).length).map(({ entry }) => entry.model);
       if (unmatched.length) warnings.push(`${snap.source} lists no quota group for ${[...new Set(unmatched)].join(", ")}; those models aren't quota-checked.`);
     }
+    let capabilityCheck = null;
+    if (flags.capabilities !== undefined) {
+      capabilityCheck = checkCapabilities(config, readCapabilities(flags.capabilities));
+      if (capabilityCheck.error) warnings.push(`--capabilities: ${capabilityCheck.error}`);
+      for (const m of capabilityCheck.notAdvertised || []) warnings.push(`${m.id} is in config but ${m.provider} doesn't advertise it (orchestrator_capabilities): every dispatch to it is refused. Remove or replace it through t3-swarm-setup.`);
+      for (const m of capabilityCheck.providerUnavailable || []) warnings.push(`${m.id}: provider ${m.provider} ${m.why}.`);
+    }
     const writable = checkWritable(SWARM_HOME);
     if (!writable) {
       errors.push(`SWARM_HOME (${SWARM_HOME}) is not writable. Mode 2 requires auto or full-access runtime mode.`);
@@ -2777,11 +2988,16 @@ load then; prefer Mode 1 or solo.
         outcomeDecay: decayTable(health.outcomes),
         recentQuotaErrors: health.recentQuotaErrors,
         activeWaves: Object.fromEntries(Object.entries(health.activeWaves).map(([k, v]) => [k, { localInFlight: localInFlight(v), total: v.length }])),
+        unavailable: health.unavailable,
       },
     }));
     if (!healthRes.ok) {
       out(healthRes, 1);
       return;
+    }
+    const configuredIds = new Set(configuredEntries(config).map(({ entry }) => entryId(entry)));
+    for (const [id, u] of Object.entries(healthRes.unavailable || {})) {
+      if (configuredIds.has(id)) warnings.push(`${id} was refused at dispatch ${u.count}x (last ${u.at}: ${u.reason}). It is skipped for ${UNAVAILABLE_HOURS} h after each refusal; remove or replace it in config through t3-swarm-setup.`);
     }
     // A broken hooks.mjs fails open (picks go on), so say so loudly here.
     const hooksPresent = fs.existsSync(HOOKS_PATH);
@@ -2832,6 +3048,8 @@ load then; prefer Mode 1 or solo.
         outcomeDecay: healthRes.outcomeDecay,
         recentQuotaErrors: healthRes.recentQuotaErrors,
         activeWaves: healthRes.activeWaves,
+        ...(Object.keys(healthRes.unavailable || {}).length ? { unavailable: healthRes.unavailable } : {}),
+        ...(capabilityCheck ? { capabilityCheck } : {}),
         selection,
         statusUpdates: resolveStatusUpdates(config),
         viewer: resolveViewer(config),
@@ -3221,11 +3439,14 @@ ${streams.map((st) => `- ${st} | ledger: \`${streamLedgerPath(runId, st)}\` | br
 
   if (cmd === "report") {
     const id = typeof flags.model === "string" ? flags.model.trim() : "";
-    const outcome = typeof flags.outcome === "string" ? flags.outcome.trim().toLowerCase() : "";
-    if (!id.includes(":") || !OUTCOMES.includes(outcome)) {
-      out({ ok: false, error: `Usage: swarm.mjs report --model <provider:model> --outcome ${OUTCOMES.join("|")} [--run <runId>] [--stream <name>] [--slot <waveSlot>] [--reset <duration|ISO>] [--reason "..."]` }, 1);
+    let outcome = typeof flags.outcome === "string" ? flags.outcome.trim().toLowerCase() : "";
+    if (!id.includes(":") || !(OUTCOMES.includes(outcome) || outcome === "unavailable")) {
+      out({ ok: false, error: `Usage: swarm.mjs report --model <provider:model> --outcome ${OUTCOMES.join("|")}|unavailable [--run <runId>] [--stream <name>] [--slot <waveSlot>] [--reset <duration|ISO>] [--reason "..."]` }, 1);
       return;
     }
+    // A dispatch T3 refused because the provider doesn't offer the model is not a work outcome: say so once and
+    // keep that model out of picks, instead of decaying its weight one "blocked" at a time.
+    if (outcome === "blocked" && typeof flags.reason === "string" && NOT_ADVERTISED_RE.test(flags.reason)) outcome = "unavailable";
     const reset = parseReset(flags.reset);
     if (reset.error) {
       out({ ok: false, error: reset.error }, 1);
@@ -3241,6 +3462,32 @@ ${streams.map((st) => `- ${st} | ledger: \`${streamLedgerPath(runId, st)}\` | br
     const model = id.slice(id.indexOf(":") + 1);
     if (outcome === "quota") await prefetchUsage(config, { force: [provider] });
     const quotaPlan = outcome === "quota" ? planQuotaCooldown(config, { provider, model, id, untilMs: reset.untilMs }) : null;
+    if (outcome === "unavailable") {
+      const res = await withHealth((health) => {
+        const at = new Date().toISOString();
+        const why = reason || "T3 refused the dispatch: the provider doesn't advertise this model";
+        const until = new Date(Date.now() + UNAVAILABLE_HOURS * 3_600_000).toISOString();
+        health.cooldowns[id] = { until, minutes: UNAVAILABLE_HOURS * 60, reason: `unavailable: ${why}`, setAt: at };
+        const prev = health.unavailable[id];
+        health.unavailable[id] = { at, reason: why, count: (prev?.count || 0) + 1, firstAt: prev?.firstAt || at };
+        const released = releaseWave(health, { run: runId, stream, slot, model: id });
+        appendHistory(HISTORY_PATH, { at, model: id, outcome, ...(runId ? { run: runId } : {}), ...(stream ? { stream } : {}), ...(slot ? { slot } : {}), reason: why });
+        const payload = {
+          ok: true,
+          model: id,
+          outcome,
+          cooldown: { key: id, until },
+          ...(released ? { waveReleased: released } : {}),
+          next: `Pick again: ${id} is skipped for ${UNAVAILABLE_HOURS} h. If the tier has nothing else, bump it (e.g. balanced -> heavy). Tell the Coordinator to remove ${id} from config (t3-swarm-setup); doctor lists it.`,
+          ...(released?.via === "t3-box-router" ? { release: `box-router done --slot ${released.id} --outcome failed` } : {}),
+          ...(!known ? { warnings: [`${id} is not a configured lead or worker; recorded anyway.`] } : {}),
+        };
+        return { save: true, payload };
+      });
+      if (res.ok) await markWorker(runId, slot, { reportedAt: new Date().toISOString(), outcome });
+      out(res, res.ok ? 0 : 1);
+      return;
+    }
     const res = await withHealth(async (health) => {
       const at = new Date().toISOString();
       const priorOutcome = health.outcomes[id] ? { ...health.outcomes[id] } : null;
@@ -3271,6 +3518,7 @@ ${streams.map((st) => `- ${st} | ledger: \`${streamLedgerPath(runId, st)}\` | br
       appendHistory(HISTORY_PATH, { at, model: id, outcome, ...(runId ? { run: runId } : {}), ...(stream ? { stream } : {}), ...(slot ? { slot } : {}), ...(reason ? { reason } : {}), ...(payload.quotaRecorded ? { resetAt: payload.quotaRecorded.resetAt } : {}) });
       return { save: true, payload: withHookWarnings(payload) };
     });
+    if (res.ok) await markWorker(runId, slot, { reportedAt: new Date().toISOString(), outcome });
     out(res, res.ok ? 0 : 1);
     return;
   }
@@ -3315,9 +3563,320 @@ ${streams.map((st) => `- ${st} | ledger: \`${streamLedgerPath(runId, st)}\` | br
       }
       return { save: true, payload: withHookWarnings({ ...waveInfo, count: picks.length, configSource, picks, ...brief }) };
     });
+    if (res.ok && res.run) Object.assign(res, recordPicks(res.run, cmd === "pick-worker" ? [res] : res.picks));
     out(res, res.ok ? 0 : 1);
     return;
   }
+
+  // After delegate_task returns: record the worker's thread (and branch), so the watchdog can find it.
+  if (cmd === "dispatched") {
+    const slot = typeof flags.slot === "string" ? flags.slot.trim() : "";
+    const thread = typeof flags.thread === "string" ? flags.thread.trim() : "";
+    if (!slot || !thread) {
+      out({ ok: false, error: "Usage: swarm.mjs dispatched --slot <waveSlot> --thread <childThreadId> [--branch <branch>] [--worktree <path>] [--task <taskId>] [--run <runId>]" }, 1);
+      return;
+    }
+    const runId = currentRun() || findRunForSlot(RUNS_DIR, slot);
+    if (!runId || !fs.existsSync(runLedgerPath(runId))) {
+      out({ ok: false, error: `No run found for slot ${slot}: pass --run <runId>.` }, 1);
+      return;
+    }
+    const health = loadHealthLocked();
+    const wave = health.ok ? Object.entries(health.health.activeWaves).flatMap(([k, list]) => (k === runId || k.startsWith(`${runId}#`) ? list : [])).find((w) => w.id === slot) : null;
+    const rec = updateWorkerRecords(RUNS_DIR, runId, (r) => {
+      let w = r.workers.find((x) => x.slot === slot);
+      if (!w) {
+        w = { slot, ...(wave ? { model: wave.model, tier: wave.tier, environment: wave.environment, remote: wave.remote, ...(wave.via ? { via: wave.via } : {}), pickedAt: wave.at } : { pickedAt: new Date().toISOString() }) };
+        if (w.remote && w.via === "t3-box-router") w.branch = routerWorkerBranch(runId, slot);
+        r.workers.push(w);
+      }
+      w.thread = thread;
+      w.dispatchedAt = new Date().toISOString();
+      if (typeof flags.branch === "string" && flags.branch.trim()) w.branch = flags.branch.trim();
+      if (typeof flags.worktree === "string" && flags.worktree.trim()) w.worktree = path.resolve(flags.worktree.trim());
+      if (typeof flags.task === "string" && flags.task.trim()) w.taskId = flags.task.trim();
+      return { worker: { ...w }, leadWatchdog: r.leadWatchdog };
+    });
+    out({
+      ok: true,
+      run: runId,
+      worker: rec.worker,
+      ...(rec.worker.branch ? {} : { hint: "No branch recorded: pass --branch (or --worktree) once you know it, so the watchdog can see the worker's commits." }),
+      ...watchdogNudge(runId, rec.leadWatchdog),
+    });
+    return;
+  }
+
+  if (cmd === "watchdog") {
+    const sub = ["arm", "disarm", "check"].includes(positional[1]) ? positional[1] : "check";
+    const runId = currentRun();
+    if (runId && !fs.existsSync(runLedgerPath(runId)) && fs.existsSync(path.join(ARCHIVE_DIR, `${runId}.md`))) {
+      out({ ok: true, run: runId, ledgerStatus: "ARCHIVED", verdict: "FINISHED", update: [`Run ${runId} is finished and archived.`] });
+      return;
+    }
+    if (!runId || !fs.existsSync(runLedgerPath(runId))) {
+      out({ ok: false, error: "Usage: swarm.mjs watchdog [check|arm|disarm] --run <runId> [--since <dur|ISO>] [--stall <minutes>] [--repo <path>] [--no-fetch] [--scheduled-task <id>] [--every-ms <ms>]" }, 1);
+      return;
+    }
+    if (sub === "arm") return out(...armWatchdog(runId, configPath));
+    if (sub === "disarm") return out(...disarmWatchdog(runId));
+    const res = watchRun(config, runId);
+    out(res, res.ok ? 0 : 1);
+    return;
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Watchdog plumbing (logic in swarm-watch.mjs)
+// ---------------------------------------------------------------------------------------------------
+function watchCfg(config) {
+  const w = config?.watchdog && typeof config.watchdog === "object" ? config.watchdog : {};
+  const posInt = (v, d) => (Number.isFinite(Number(v)) && Number(v) > 0 ? Number(v) : d);
+  return {
+    stallMinutes: posInt(cliFlags.stall, posInt(w.stallMinutes, DEFAULT_STALL_MINUTES)),
+    landStallMinutes: posInt(w.landStallMinutes, DEFAULT_LAND_STALL_MINUTES),
+    everyMs: posInt(w.everyMs, DEFAULT_WATCHDOG_EVERY_MS),
+    boxProbe: w.boxProbe && typeof w.boxProbe === "object" ? w.boxProbe : {},
+  };
+}
+
+function watchdogNudge(runId, leadWatchdog) {
+  if (leadWatchdog?.scheduledTaskId) return {};
+  return {
+    watchdog: {
+      armed: false,
+      do: `Nothing else wakes you while workers run. Arm your self-wake now: node "${SCRIPT_PATH}" watchdog arm --run ${runId} (then follow its output).`,
+    },
+  };
+}
+
+// Add each pick to the run's dispatch records; returns fields for the pick output.
+function recordPicks(runId, picks) {
+  try {
+    const rec = updateWorkerRecords(RUNS_DIR, runId, (r) => {
+      const at = new Date().toISOString();
+      for (const p of picks) {
+        if (!p?.waveSlot || r.workers.some((w) => w.slot === p.waveSlot)) continue;
+        const remote = Boolean(p.placement?.remote);
+        const via = p.placement?.via || null;
+        r.workers.push({
+          slot: p.waveSlot,
+          model: `${p.provider}:${p.model}`,
+          tier: `${p.tier}:${p.depth}`,
+          environment: p.placement?.environment || "local",
+          remote,
+          ...(via ? { via } : {}),
+          ...(p.readOnly ? { readOnly: true } : {}),
+          pickedAt: at,
+          ...(remote && via === "t3-box-router" && !p.readOnly ? { branch: routerWorkerBranch(runId, p.waveSlot) } : {}),
+        });
+      }
+      return r.leadWatchdog;
+    });
+    return {
+      afterDispatch: `After each delegate_task: node "${SCRIPT_PATH}" dispatched --slot <waveSlot> --thread <childThreadId> [--branch <its branch>] (the watchdog reads its branch and worktree).`,
+      ...watchdogNudge(runId, rec),
+    };
+  } catch (err) {
+    return { warnings: [`couldn't record the pick for the watchdog: ${err.message}`] };
+  }
+}
+
+// report: close the worker's record (fail soft; a run may predate records).
+async function markWorker(runId, slot, fields) {
+  if (!slot) return;
+  const run = runId || findRunForSlot(RUNS_DIR, slot);
+  if (!run || !fs.existsSync(path.join(RUNS_DIR, `${run}.workers.json`))) return;
+  try {
+    updateWorkerRecords(RUNS_DIR, run, (r) => {
+      const w = r.workers.find((x) => x.slot === slot);
+      if (w) Object.assign(w, fields);
+    });
+  } catch {}
+}
+
+function armWatchdog(runId, configPath) {
+  const { everyMs } = watchCfg(activeConfig);
+  const every = Number(cliFlags["every-ms"]) > 0 ? Math.max(60_000, Number(cliFlags["every-ms"])) : everyMs;
+  const given = typeof cliFlags["scheduled-task"] === "string" ? cliFlags["scheduled-task"].trim() : "";
+  const save = (id, via) => {
+    updateWorkerRecords(RUNS_DIR, runId, (r) => { r.leadWatchdog = { scheduledTaskId: id, everyMs: every, armedAt: new Date().toISOString(), via }; });
+    return [{ ok: true, armed: true, scheduledTaskId: id, everyMs: every, via, next: `Before you return STATUS: node "${SCRIPT_PATH}" watchdog disarm --run ${runId}` }];
+  };
+  if (given) return save(given, "recorded");
+  const prompt = buildWatchdogPrompt({ runId, scriptPath: SCRIPT_PATH, configPath });
+  const payload = { title: `Lead watchdog: ${slugFromRunId(runId)}`, prompt, bindToCurrentThread: true, schedule: { type: "interval", everyMs: every } };
+  if (acpBridgeAvailable()) {
+    const res = callAcpMcp("schedule_task", payload);
+    const id = res.ok ? res.result?.scheduledTaskId || res.result?.id : null;
+    if (id) return save(id, "acp-mcp-call");
+  }
+  return [{
+    ok: true,
+    armed: false,
+    scheduleTask: payload,
+    next: `Call schedule_task with scheduleTask exactly (it binds to your own thread), then: node "${SCRIPT_PATH}" watchdog arm --run ${runId} --scheduled-task <scheduledTaskId>. If schedule_task isn't available, say so in the ledger's Decisions.`,
+  }];
+}
+
+function disarmWatchdog(runId) {
+  const rec = readWorkerRecords(RUNS_DIR, runId);
+  const id = rec.leadWatchdog?.scheduledTaskId;
+  if (!id) return [{ ok: true, disarmed: false, note: "No Lead watchdog recorded for this run." }];
+  let deleted = false;
+  if (acpBridgeAvailable()) {
+    const res = callAcpMcp("delete_scheduled_task", { scheduledTaskId: id });
+    deleted = res.ok || /not found|does not exist/i.test(res.error || "");
+  }
+  updateWorkerRecords(RUNS_DIR, runId, (r) => { r.leadWatchdog = null; });
+  return [{ ok: true, disarmed: true, scheduledTaskId: id, ...(deleted ? { deleted: true } : { next: `Call delete_scheduled_task with scheduledTaskId ${id}.` }) }];
+}
+
+function gitOk(repo, args) {
+  try { execFileSync("git", ["-C", repo, ...args], { stdio: "ignore", timeout: 15_000 }); return true; } catch { return false; }
+}
+
+function routerWorktreeRoot(label) {
+  const m = router()?.config?.machines?.[label];
+  return typeof m?.worktreeRoot === "string" && m.worktreeRoot ? m.worktreeRoot.replace(/\/+$/, "") : "~/work";
+}
+
+function parseSince(raw, now) {
+  if (raw === undefined) return now - DEFAULT_SINCE_MINUTES * 60_000;
+  const m = parseDurationMinutes(String(raw));
+  if (Number.isFinite(m) && m >= 1) return now - m * 60_000;
+  const t = Date.parse(String(raw));
+  return Number.isFinite(t) ? t : now - DEFAULT_SINCE_MINUTES * 60_000;
+}
+
+function watchRun(config, runId) {
+  const now = Date.now();
+  const cfg = watchCfg(config);
+  const sinceMs = parseSince(cliFlags.since, now);
+  const warnings = [];
+  const ledger = runLedgerPath(runId);
+  const streams = runStreams(runId);
+  const ledgerTexts = [ledgerText(ledger), ...streams.map((st) => ledgerText(streamLedgerPath(runId, st)))].join("\n");
+  const rows = ledgerRowsBySlot(ledgerTexts);
+  const records = readWorkerRecords(RUNS_DIR, runId);
+
+  // In-flight workers: unreported records, plus (for runs that predate records) the run's activeWaves picks.
+  const inFlight = records.workers.filter((w) => !w.reportedAt).map((w) => ({ ...w }));
+  const health = loadHealthLocked();
+  if (health.ok) {
+    for (const [k, list] of Object.entries(health.health.activeWaves)) {
+      if (k !== runId && !k.startsWith(`${runId}#`)) continue;
+      for (const w of list) {
+        if (records.workers.some((r) => r.slot === w.id)) continue;
+        inFlight.push({ slot: w.id, model: w.model, tier: w.tier, environment: w.environment, remote: w.remote, ...(w.via ? { via: w.via } : {}), pickedAt: w.at, legacy: true, ...(w.remote && w.via === "t3-box-router" ? { branch: routerWorkerBranch(runId, w.id) } : {}) });
+      }
+    }
+  }
+  const workers = [];
+  for (const w of inFlight) {
+    const row = rows.get(w.slot);
+    if (row?.done) continue; // the ledger says it returned
+    if (!w.branch && row?.branch) w.branch = row.branch;
+    if (!w.thread && row?.thread) w.thread = row.thread;
+    workers.push(w);
+  }
+
+  const repo = typeof cliFlags.repo === "string" ? gitRoot(path.resolve(cliFlags.repo)) : gitRoot(process.cwd());
+  let refs = [];
+  if (!repo) warnings.push("Not in a git checkout of the run's repo (pass --repo): commits weren't checked.");
+  else {
+    if (!cliFlags["no-fetch"]) {
+      const f = fetchRun(repo, runId, workers.map((w) => w.branch).filter(Boolean));
+      if (!f.ok) warnings.push(`git fetch origin failed (${f.error}): using the last fetched refs.`);
+      else if (f.warning) warnings.push(f.warning);
+    }
+    refs = runRefs(repo, runId);
+  }
+  const wts = repo ? localWorktrees(repo) : {};
+
+  // Evidence per worker. Box probes stop after one failure per box and a total budget, so a tick stays short.
+  const localDirs = [];
+  const probeFailed = new Set();
+  const PROBE_BUDGET_MS = 60_000;
+  for (const w of workers) {
+    const ev = { jobs: [] };
+    if (repo && w.branch) {
+      const t = refTimes(repo, [`refs/remotes/origin/${w.branch}`, `refs/heads/${w.branch}`]);
+      const vals = Object.values(t);
+      if (vals.length) ev.commitAt = Math.max(...vals);
+    }
+    if (!w.remote) {
+      const dir = w.worktree || (w.branch ? wts[w.branch] : null);
+      if (dir && dir !== repo) {
+        const a = worktreeActivity(dir);
+        if (a.ok) {
+          Object.assign(ev, { lastChangeAt: a.lastChangeAt, headAt: a.headAt, worktreeReadable: true });
+          w.worktree = dir;
+          localDirs.push(dir);
+        }
+      }
+    } else if (w.branch && !w.readOnly) {
+      const argv = cfg.boxProbe[w.environment] || cfg.boxProbe["*"];
+      if (argv && probeFailed.has(w.environment)) warnings.push(`skipped the box probe for ${w.slot}: ${w.environment} didn't answer.`);
+      else if (argv && Date.now() - now > PROBE_BUDGET_MS) warnings.push(`skipped the box probe for ${w.slot}: probes used their time budget.`);
+      else if (argv) {
+        const dir = `${routerWorktreeRoot(w.environment)}/${w.branch}`;
+        const p = probeBox(argv, dir, { lookbackMinutes: Math.max(240, Math.ceil((now - Date.parse(w.pickedAt || now)) / 60_000) + 5) });
+        if (p.ok) {
+          Object.assign(ev, { lastChangeAt: p.lastChangeAt, headAt: p.headAt, jobs: p.jobs, worktreeReadable: true });
+          if (p.noDir) w.note = "its worktree doesn't exist on the box yet";
+        } else {
+          probeFailed.add(w.environment);
+          warnings.push(`box probe for ${w.environment} failed (${p.error}): judged ${w.slot} by origin only.`);
+        }
+      }
+    }
+    w._ev = ev;
+  }
+  if (localDirs.length) {
+    const jobs = localJobs(localDirs);
+    for (const w of workers) if (w.worktree && jobs[w.worktree]?.length) w._ev.jobs = [...new Set(jobs[w.worktree])];
+  }
+  const judged = workers.map((w) => {
+    const { _ev, legacy, ...rest } = w;
+    const c = classifyWorker(w, _ev, { now, stallMinutes: cfg.stallMinutes });
+    return {
+      ...rest,
+      ...c,
+      ...(_ev.commitAt ? { lastCommitAt: new Date(_ev.commitAt).toISOString() } : {}),
+      ...(_ev.lastChangeAt ? { lastChangeAt: new Date(_ev.lastChangeAt).toISOString() } : {}),
+      evidence: [w.branch && repo ? "commits" : null, _ev.worktreeReadable ? (w.remote ? "box probe" : "worktree") : null].filter(Boolean),
+      ...(legacy ? { recorded: false } : {}),
+    };
+  });
+
+  // What landed: commits on the run's branches (origin) and on local worker branches since `since`.
+  const localRefs = judged.filter((w) => !w.remote && w.branch).map((w) => `refs/heads/${w.branch}`);
+  const allRefs = [...new Set([...refs, ...judged.filter((w) => w.branch).map((w) => `refs/remotes/origin/${w.branch}`), ...localRefs])];
+  // Only commits made for the run count: anything already on its base (the Git Base commit) is excluded.
+  const baseSha = /\*\*Git Base:\*\* `[^`@]+@([0-9a-f]{7,40})`/.exec(ledgerText(ledger))?.[1] || null;
+  const base = baseSha && repo && gitOk(repo, ["cat-file", "-e", `${baseSha}^{commit}`]) ? baseSha : null;
+  const landed = repo ? landedSince(repo, allRefs, sinceMs, { base }) : [];
+  const lastLandedAt = repo ? lastLanded(repo, allRefs, base) : null;
+  const judgement = judgeRun({ workers: judged, landed, lastLandedAt, now, sinceMs, landStallMinutes: cfg.landStallMinutes, stallMinutes: cfg.stallMinutes });
+  const boxWorkers = judged.filter((w) => w.remote && !w.readOnly);
+  if (boxWorkers.length && !Object.keys(cfg.boxProbe).length) warnings.push('No watchdog.boxProbe in config: box workers are judged by the commits they push. Set "watchdog": { "boxProbe": { "<box label>": ["<command that runs one shell command on that box>"] } } to see their file changes and live jobs.');
+
+  return {
+    ok: true,
+    run: runId,
+    ledgerStatus: readLedgerStatus(ledger),
+    at: new Date(now).toISOString(),
+    since: new Date(sinceMs).toISOString(),
+    ...judgement,
+    landed,
+    workers: judged,
+    stalled: judged.filter((w) => w.state === "stalled").map((w) => w.slot),
+    unverified: judged.filter((w) => w.state === "unverified").map((w) => w.slot),
+    leadWatchdog: records.leadWatchdog ? { armed: true, ...records.leadWatchdog } : { armed: false },
+    thresholds: { stallMinutes: cfg.stallMinutes, landStallMinutes: cfg.landStallMinutes },
+    ...(warnings.length ? { warnings } : {}),
+  };
 }
 
 main().catch((err) => {

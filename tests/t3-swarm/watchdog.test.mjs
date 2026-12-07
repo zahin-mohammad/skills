@@ -1,0 +1,256 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { fixture, initRun } from './helpers.mjs';
+import { buildStatusPrompt } from '../../skills/t3-swarm/scripts/swarm-schedule.mjs';
+import { classifyWorker, judgeRun, parseBoxProbe, ledgerRowsBySlot, routerWorkerBranch } from '../../skills/t3-swarm/scripts/swarm-watch.mjs';
+
+const MIN = 60_000;
+const ago = (m) => new Date(Date.now() - m * MIN).toISOString();
+
+/** A fixture whose origin is a local bare repo, with the run's integration branch pushed. */
+function runFixture(t, opts = {}) {
+  const pre = fixture(t, { ...opts, git: false });
+  const origin = path.join(pre.dir, 'origin.git');
+  spawnSync('git', ['init', '-q', '--bare', '-b', 'main', origin], { env: pre.env });
+  pre.git('init', '-q', '-b', 'main');
+  pre.git('config', 'user.name', 'Test');
+  pre.git('config', 'user.email', 'test@example.invalid');
+  pre.git('commit', '--allow-empty', '-qm', 'fixture');
+  pre.git('remote', 'add', 'origin', origin);
+  pre.git('push', '-q', 'origin', 'main');
+  const runId = initRun(pre);
+  pre.git('switch', '-q', '-c', `swarm/${runId}`);
+  pre.git('push', '-q', '-u', 'origin', `swarm/${runId}`);
+  return { ...pre, origin, runId };
+}
+
+/** Commit on a branch (in a worktree) at a given time and push it. */
+function commitAt(f, dir, msg, minutesAgo, { push = true } = {}) {
+  const when = ago(minutesAgo);
+  const p = spawnSync('git', ['-C', dir, 'commit', '--allow-empty', '-qm', msg], { env: { ...f.env, GIT_COMMITTER_DATE: when, GIT_AUTHOR_DATE: when }, encoding: 'utf8' });
+  assert.equal(p.status, 0, p.stderr);
+  if (push) assert.equal(spawnSync('git', ['-C', dir, 'push', '-q', '-u', 'origin', 'HEAD'], { env: f.env, encoding: 'utf8' }).status, 0);
+}
+
+const editWorkers = (f, fn) => {
+  const file = path.join(f.runsDir, `${f.runId}.workers.json`);
+  const j = JSON.parse(fs.readFileSync(file, 'utf8'));
+  fn(j);
+  fs.writeFileSync(file, JSON.stringify(j, null, 2));
+};
+
+test('classifyWorker: live job or recent change is active; quiet with a readable worktree is stalled; origin only is unverified', () => {
+  const now = Date.now();
+  const w = { dispatchedAt: ago(60) };
+  assert.equal(classifyWorker(w, { commitAt: now - 5 * MIN }, { now }).state, 'active');
+  assert.equal(classifyWorker(w, { jobs: ['godot'], worktreeReadable: true }, { now }).state, 'active');
+  const quiet = classifyWorker(w, { lastChangeAt: now - 40 * MIN, worktreeReadable: true }, { now });
+  assert.equal(quiet.state, 'stalled');
+  assert.equal(quiet.quietMinutes, 40);
+  assert.equal(classifyWorker(w, {}, { now }).state, 'unverified');
+  assert.equal(classifyWorker({ dispatchedAt: ago(5) }, {}, { now }).state, 'active', 'a fresh dispatch is not judged yet');
+});
+
+test('judgeRun: never "no change": it reports what landed, what runs, and a STALLED verdict with a prod', () => {
+  const now = Date.now();
+  const since = now - 30 * MIN;
+  const landed = [{ sha: 'abc', at: ago(3), subject: 'fix the menu', branch: 'swarm/r--w-1' }];
+  const active = { slot: 's1', model: 'p:m', environment: 'box-1', state: 'active', quietMinutes: 2, jobs: ['godot'] };
+  const stalled = { slot: 's2', model: 'p:m2', environment: 'local', state: 'stalled', quietMinutes: 42, thread: 't-2' };
+
+  const progress = judgeRun({ workers: [active], landed, lastLandedAt: now - 3 * MIN, now, sinceMs: since });
+  assert.equal(progress.verdict, 'PROGRESS');
+  assert.match(progress.update[0], /Landed in the last 30 min: 1 commit/);
+  assert.match(progress.update[1], /running godot/);
+  assert.equal(progress.prod, undefined);
+
+  const working = judgeRun({ workers: [active], landed: [], lastLandedAt: now - 50 * MIN, now, sinceMs: since });
+  assert.equal(working.verdict, 'WORKING');
+  assert.match(working.update[0], /Nothing landed in the last 30 min \(last commit 50 min ago\)/);
+
+  const st = judgeRun({ workers: [active, stalled], landed, lastLandedAt: now, now, sinceMs: since });
+  assert.equal(st.verdict, 'STALLED');
+  assert.match(st.prod, /s2 .*thread t-2.*quiet 42 min/);
+  assert.match(st.prod, /task_cancel/);
+
+  const silent = judgeRun({ workers: [], landed: [], lastLandedAt: now - 60 * MIN, now, sinceMs: since });
+  assert.equal(silent.verdict, 'STALLED', 'nothing landed for 45+ min and nothing running is a stall');
+  assert.equal(silent.prod, undefined, 'no worker to name: the caller checks the Lead instead');
+  assert.equal(silent.leadCheck, true);
+
+  // One dead box worker must not hide behind others' commits.
+  const dead = { slot: 'dead0001', model: 'p:m3', environment: 'box-1', state: 'unverified', quietMinutes: 60 };
+  const hidden = judgeRun({ workers: [active, dead], landed, lastLandedAt: now - 3 * MIN, now, sinceMs: since });
+  assert.equal(hidden.verdict, 'STALLED');
+  assert.match(hidden.prod, /dead0001/);
+  assert.ok(!hidden.update.some((l) => /nothing landed/i.test(l)), 'commits did land');
+  const young = judgeRun({ workers: [active, { ...dead, quietMinutes: 25 }], landed, lastLandedAt: now - 3 * MIN, now, sinceMs: since });
+  assert.equal(young.verdict, 'PROGRESS', "the Lead's own 20-minute check handles it first");
+  const integrating = judgeRun({ workers: [], landed: [], lastLandedAt: now - 10 * MIN, now, sinceMs: since });
+  assert.equal(integrating.verdict, 'IDLE');
+  for (const j of [progress, working, st, silent, integrating]) assert.ok(!j.update.some((l) => /no change/i.test(l)));
+});
+
+test('parseBoxProbe and ledgerRowsBySlot', () => {
+  assert.deepEqual(parseBoxProbe('HEAD 100\nMTIME 200\nJOB godot\nJOB godot\nJOB node'), { ok: true, headAt: 100_000, lastChangeAt: 200_000, jobs: ['godot', 'node'] });
+  assert.equal(parseBoxProbe('NODIR').noDir, true);
+  assert.equal(parseBoxProbe('HEAD \nMTIME ').lastChangeAt, null);
+  assert.equal(parseBoxProbe('garbage').ok, false);
+
+  const rows = ledgerRowsBySlot([
+    '- [ ] fix menu | balanced:medium | p:m | place:local | slot:aa11bb22 | taskId:t1 | swarm/x--w-aa11@1234567 | loops:0 | running',
+    '- [x] docs | fast:low | p:m | place:local | slot:cc33dd44 | taskId:t2 | branch@sha | loops:0 | done',
+  ].join('\n'));
+  assert.deepEqual(rows.get('aa11bb22'), { done: false, branch: 'swarm/x--w-aa11', thread: null });
+  assert.equal(rows.get('cc33dd44').done, true);
+  assert.equal(rows.get('cc33dd44').branch, null);
+  assert.equal(routerWorkerBranch('2026-01-01T00-00-00-x-abcd', 'abcdef0123456789'), 'swarm/2026-01-01T00-00-00-x-abcd--w-abcdef012345');
+});
+
+test('picks are recorded for the watchdog; dispatched adds the thread; a quiet local worktree is STALLED; a change revives it', (t) => {
+  const f = runFixture(t);
+  const pick = f.swOk('pick-worker', 'fast:low', '--run', f.runId);
+  assert.match(pick.afterDispatch, /dispatched --slot <waveSlot> --thread <childThreadId>/);
+  assert.equal(pick.watchdog.armed, false);
+  assert.match(pick.watchdog.do, /watchdog arm --run/);
+  const rec = JSON.parse(fs.readFileSync(path.join(f.runsDir, `${f.runId}.workers.json`), 'utf8'));
+  assert.equal(rec.workers.length, 1);
+  assert.equal(rec.workers[0].slot, pick.waveSlot);
+
+  // The worker's own worktree and branch, with one commit an hour ago.
+  const branch = 't3/worker-1';
+  const wt = path.join(f.dir, 'wt1');
+  f.git('worktree', 'add', '-q', '-b', branch, wt);
+  commitAt(f, wt, 'wip: start', 60, { push: false });
+  const d = f.swOk('dispatched', '--slot', pick.waveSlot, '--thread', 'thread-w1', '--branch', branch, '--run', f.runId);
+  assert.equal(d.worker.thread, 'thread-w1');
+
+  let w = f.swOk('watchdog', '--run', f.runId, '--no-fetch');
+  assert.equal(w.workers[0].state, 'active', 'just dispatched');
+  assert.equal(w.leadWatchdog.armed, false);
+
+  // An hour later with nothing changed: stalled.
+  editWorkers(f, (j) => { j.workers[0].pickedAt = ago(70); j.workers[0].dispatchedAt = ago(65); });
+  const file = path.join(wt, 'edit.txt');
+  fs.writeFileSync(file, 'half done');
+  const old = new Date(Date.now() - 50 * MIN);
+  fs.utimesSync(file, old, old);
+  w = f.swOk('watchdog', '--run', f.runId, '--no-fetch');
+  assert.equal(w.workers[0].state, 'stalled', JSON.stringify(w.workers[0]));
+  assert.deepEqual(w.stalled, [pick.waveSlot]);
+  assert.equal(w.verdict, 'STALLED');
+  assert.match(w.prod, /thread-w1/);
+  assert.ok(w.workers[0].evidence.includes('worktree'));
+
+  // It edits a file again: active.
+  fs.writeFileSync(file, 'more');
+  w = f.swOk('watchdog', '--run', f.runId, '--no-fetch');
+  assert.equal(w.workers[0].state, 'active');
+  assert.notEqual(w.verdict, 'STALLED');
+
+  // Reported: no longer in flight.
+  f.swOk('report', '--model', `${pick.provider}:${pick.model}`, '--outcome', 'done', '--slot', pick.waveSlot);
+  w = f.swOk('watchdog', '--run', f.runId, '--no-fetch');
+  assert.equal(w.workers.length, 0);
+});
+
+test('watchdog reports commits landed on the run\'s branches since --since, read from origin', (t) => {
+  const f = runFixture(t);
+  const other = path.join(f.dir, 'clone');
+  assert.equal(spawnSync('git', ['clone', '-q', f.origin, other], { env: f.env }).status, 0);
+  spawnSync('git', ['-C', other, 'switch', '-q', '-c', `swarm/${f.runId}--w-abc`], { env: f.env });
+  spawnSync('git', ['-C', other, 'config', 'user.email', 'x@example.invalid'], { env: f.env });
+  spawnSync('git', ['-C', other, 'config', 'user.name', 'X'], { env: f.env });
+  commitAt(f, other, 'old work', 90);
+  commitAt(f, other, 'feat: new menu', 5);
+  const w = f.swOk('watchdog', '--run', f.runId, '--since', '30m');
+  assert.equal(w.landed.length, 1);
+  assert.equal(w.landed[0].subject, 'feat: new menu');
+  assert.equal(w.landed[0].branch, `swarm/${f.runId}--w-abc`);
+  assert.equal(w.verdict, 'PROGRESS');
+  assert.equal(w.ledgerStatus, 'RUNNING');
+});
+
+test('box workers: the configured probe supplies file changes and live jobs; without one they are unverified', (t) => {
+  const probe = (dirName, body) => {
+    const p = path.join(dirName, 'probe.sh');
+    fs.writeFileSync(p, `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+    return p;
+  };
+  const f = runFixture(t, { config: (c) => { c.watchdog = { boxProbe: { 'box-1': [] } }; } });
+  const busy = probe(f.dir, `echo "HEAD 1"; echo "MTIME $(($(date +%s) - 3000))"; echo "JOB godot"`);
+  const cfg = JSON.parse(fs.readFileSync(f.configPath, 'utf8'));
+  cfg.watchdog.boxProbe['box-1'] = [busy];
+  fs.writeFileSync(f.configPath, JSON.stringify(cfg));
+  fs.writeFileSync(path.join(f.runsDir, `${f.runId}.workers.json`), JSON.stringify({
+    workers: [{ slot: 'box11111', model: 'claudeAgent:claude-opus-5-5', environment: 'box-1', remote: true, via: 't3-box-router', pickedAt: ago(90), dispatchedAt: ago(90), branch: routerWorkerBranch(f.runId, 'box11111'), thread: 'thread-box' }],
+    leadWatchdog: null,
+  }));
+  let w = f.swOk('watchdog', '--run', f.runId, '--no-fetch');
+  assert.equal(w.workers[0].state, 'active');
+  assert.deepEqual(w.workers[0].jobs, ['godot']);
+  assert.equal(w.verdict, 'WORKING');
+
+  cfg.watchdog.boxProbe['box-1'] = [probe(f.dir, `echo "HEAD 1"; echo "MTIME $(($(date +%s) - 3000))"`)];
+  fs.writeFileSync(f.configPath, JSON.stringify(cfg));
+  w = f.swOk('watchdog', '--run', f.runId, '--no-fetch');
+  assert.equal(w.workers[0].state, 'stalled');
+  assert.equal(w.verdict, 'STALLED');
+
+  delete cfg.watchdog;
+  fs.writeFileSync(f.configPath, JSON.stringify(cfg));
+  w = f.swOk('watchdog', '--run', f.runId, '--no-fetch');
+  assert.equal(w.workers[0].state, 'unverified');
+  assert.ok(w.warnings.some((x) => /boxProbe/.test(x)));
+});
+
+test('runs that predate dispatch records: the watchdog falls back to the run\'s in-flight wave picks', (t) => {
+  const f = runFixture(t);
+  f.editHealth((h) => { h.activeWaves = { [f.runId]: [{ id: 'legacy01', at: ago(50), model: 'codex:gpt-6.2-sol', tier: 'heavy:high', environment: 'box-1', remote: true, via: 't3-box-router' }] }; });
+  const w = f.swOk('watchdog', '--run', f.runId, '--no-fetch');
+  assert.equal(w.workers.length, 1);
+  assert.equal(w.workers[0].recorded, false);
+  assert.equal(w.workers[0].branch, routerWorkerBranch(f.runId, 'legacy01'));
+  assert.equal(w.workers[0].state, 'unverified');
+});
+
+test('watchdog arm/disarm: without the ACP bridge it hands back the schedule_task call, then records it; finish flags a leftover', (t) => {
+  const f = runFixture(t);
+  const arm = f.swOk('watchdog', 'arm', '--run', f.runId);
+  assert.equal(arm.armed, false);
+  assert.equal(arm.scheduleTask.bindToCurrentThread, true);
+  assert.equal(arm.scheduleTask.schedule.everyMs, 900000);
+  assert.match(arm.scheduleTask.prompt, /watchdog --run/);
+  assert.match(arm.scheduleTask.prompt, /\[SWARM ROLE: LEAD\]/);
+  const rec = f.swOk('watchdog', 'arm', '--run', f.runId, '--scheduled-task', 'sched-1');
+  assert.equal(rec.armed, true);
+  assert.equal(f.swOk('watchdog', '--run', f.runId, '--no-fetch').leadWatchdog.scheduledTaskId, 'sched-1');
+  assert.equal(f.swOk('pick-worker', 'fast:low', '--run', f.runId).watchdog, undefined, 'no nudge once armed');
+
+  const ledger = path.join(f.runsDir, `${f.runId}.md`);
+  fs.writeFileSync(ledger, fs.readFileSync(ledger, 'utf8').replace('Status:** RUNNING', 'Status:** COMPLETE'));
+  const fin = f.swOk('finish', f.runId);
+  assert.equal(fin.pendingWatchdogDelete.scheduledTaskId, 'sched-1');
+  assert.ok(fin.companions.some((p) => p.endsWith('.workers.json')));
+});
+
+test('the status check-in prompt runs the watchdog, posts output every tick and prods a stalled Lead once', () => {
+  const prompt = buildStatusPrompt({ runId: '2026-12-01T19-57-00-demo-abcd', scriptPath: '/s/swarm.mjs', configPath: '/c.json', everyMs: 30 * MIN, leads: [{ stream: null, threadId: 't-lead' }] });
+  assert.match(prompt, /node "\/s\/swarm.mjs" watchdog --run 2026-12-01T19-57-00-demo-abcd --since 30m --config "\/c.json"/);
+  assert.match(prompt, /Never post "no change"/);
+  assert.match(prompt, /STALLED/);
+  assert.match(prompt, /with a `prod`, send it to the Lead in one `t3_thread_send`/);
+  assert.match(prompt, /`leadCheck`/);
+  assert.doesNotMatch(prompt, /post nothing/);
+});
+
+test('doctor rejects a malformed watchdog block', (t) => {
+  const f = fixture(t, { config: (c) => { c.watchdog = { stallMinutes: -1, boxProbe: { 'box-1': 'ssh box-1' } }; } });
+  const doc = f.sw('doctor');
+  assert.equal(doc.json.ok, false);
+  assert.ok(doc.json.errors.some((e) => /watchdog.stallMinutes/.test(e)));
+  assert.ok(doc.json.errors.some((e) => /watchdog.boxProbe.box-1/.test(e)));
+});
