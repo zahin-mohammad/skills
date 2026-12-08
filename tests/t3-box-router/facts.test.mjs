@@ -10,7 +10,9 @@ import {
   applyObservations,
   applyObservationsDetailed,
   discover,
+  findT3,
   mergeFactPatch,
+  normalizeObservationRecords,
   parseT3EnvironmentList,
   probeUrl,
   proposeLabel,
@@ -431,4 +433,65 @@ test("raw MCP pages yield the same observations as their structured payloads", (
   assert.deepEqual(accept(textOnly), accept(records));
   wrapped[0].pages[0].isError = true;
   assert.throws(() => accept(wrapped), /T3 reported an error/);
+});
+
+test("findT3 checks PATH first, then ~/.t3/bin/t3, then T3CODE_CLI_PATH", (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "box-find-t3-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const homeBin = path.join(tmp, ".t3", "bin");
+  const pathBin = path.join(tmp, "pathbin");
+  const envBin = path.join(tmp, "envbin");
+  for (const d of [homeBin, pathBin, envBin]) fs.mkdirSync(d, { recursive: true });
+  const envT3 = path.join(envBin, "t3");
+  const homeT3 = path.join(homeBin, "t3");
+  const pathT3 = path.join(pathBin, "t3");
+  fs.writeFileSync(envT3, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  assert.equal(findT3(undefined, { env: { PATH: "", T3CODE_CLI_PATH: envT3 }, homedir: tmp }), envT3);
+  fs.writeFileSync(homeT3, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  assert.equal(findT3(undefined, { env: { PATH: "", T3CODE_CLI_PATH: envT3 }, homedir: tmp }), homeT3);
+  fs.writeFileSync(pathT3, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  assert.equal(findT3(undefined, { env: { PATH: pathBin, T3CODE_CLI_PATH: envT3 }, homedir: tmp }), pathT3);
+  // Explicit envPath stays isolated (used by tests simulating missing t3)
+  assert.equal(findT3("", { env: { PATH: pathBin, T3CODE_CLI_PATH: envT3 }, homedir: tmp }), null);
+});
+
+test("refreshFactsDetailed auto-observes links, providers, and paginated projects via ACP bridge", async () => {
+  const calls = [];
+  const callAcp = async (tool, args) => {
+    calls.push([tool, args]);
+    if (tool === "t3_environment_links") {
+      return { ok: true, reply: { structuredContent: { links: [homeLink] } } };
+    }
+    if (tool === "orchestrator_capabilities") {
+      return { ok: true, reply: { structuredContent: { providers: [{ providerInstanceId: "claudeAgent", canRunChildTask: true }] } } };
+    }
+    if (tool === "t3_project_list") {
+      if (!args.cursor) {
+        return { ok: true, reply: { structuredContent: { projects: [{ id: "p1", repositoryIdentity: { canonicalKey: "github.com/o/a" } }], nextCursor: "next-1" } } };
+      }
+      return { ok: true, reply: { structuredContent: { projects: [{ id: "p2", repositoryIdentity: { canonicalKey: "github.com/o/b" } }] } } };
+    }
+    return { ok: false, error: "unexpected" };
+  };
+  const cfg = config();
+  const detail = await refreshFactsDetailed(cfg, emptyState(), NOW, { t3Bin: false, acpObserve: true, callAcp, links: "read", fetch: async () => ({ status: 200, body: { cancel: async () => {} } }) });
+  assert.equal(detail.t3.ok, true);
+  assert.equal(detail.t3.source, "t3-acp");
+  assert.equal(detail.patch["home-box"].link.source, "t3-acp");
+  assert.equal(detail.patch["home-box"].link.value.status, "reachable");
+  assert.deepEqual(detail.patch["home-box"].providers.value, ["claudeAgent"]);
+  assert.deepEqual(detail.patch["home-box"].projects.value, { "github.com/o/a": "p1", "github.com/o/b": "p2" });
+  assert.equal(detail.patch["spare-box"].link.value, null);
+  assert.ok(calls.some(([t, a]) => t === "t3_project_list" && a.cursor === "next-1"));
+});
+
+test("normalizeObservationRecords accepts result/page/reply aliases and bare single records", () => {
+  const bare = { tool: "t3_environment_links", args: {}, result: { links: [homeLink] } };
+  const norm = normalizeObservationRecords(bare);
+  assert.equal(Array.isArray(norm), true);
+  assert.equal(norm.length, 1);
+  assert.deepEqual(norm[0].pages, [{ links: [homeLink] }]);
+  const state = applyObservations(config(), emptyState(), norm, NOW);
+  assert.equal(state.observations["home-box"].link.value.status, "reachable");
+  assert.deepEqual(normalizeObservationRecords({}), {});
 });

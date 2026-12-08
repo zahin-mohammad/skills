@@ -53,10 +53,10 @@ const HOME = path.resolve(process.env.T3_BOXES_HOME || path.join(os.homedir(), "
 const MAX_STDIN_BYTES = 16 * 1024 * 1024;
 
 // Commands whose decision depends on link freshness. The t3 CLI refresh (when available) runs before them.
-const REFRESH_COMMANDS = new Set(["place", "acquire", "list", "doctor", "register-payload"]);
-const REPO_COMMANDS = new Set(["place", "acquire", "list", "doctor", "register-payload", "policy-line", "swarm-setup"]);
+const REFRESH_COMMANDS = new Set(["place", "acquire", "list", "status", "doctor", "register-payload"]);
+const REPO_COMMANDS = new Set(["place", "acquire", "list", "status", "doctor", "register-payload", "policy-line", "swarm-setup"]);
 // Commands whose result reports linked boxes without a fresh profile (informational, never blocking).
-const PROFILE_REPORT_COMMANDS = new Set(["place", "acquire", "list"]);
+const PROFILE_REPORT_COMMANDS = new Set(["place", "acquire", "list", "status"]);
 
 function emit(result) {
   const ok = Array.isArray(result) || result?.ok === true;
@@ -485,7 +485,7 @@ function swarmMaxParallel(configPath = path.join(store.resolveSwarmHome(), "conf
 async function cmdObserve(config) {
   const text = await readStdin();
   if (!text.trim()) throw new UsageError("observe expects a JSON array of records on stdin.");
-  const records = parseJsonInput(text, "observe input");
+  const records = facts.normalizeObservationRecords(parseJsonInput(text, "observe input"));
   const problem = observationRecordsProblem(records);
   if (problem) return { ok: false, error: problem };
   return transaction(config, (state, now) => {
@@ -559,7 +559,7 @@ async function cmdDiscover() {
   const text = await readStdin({ idleMs: 1500 });
   let records;
   if (text.trim()) {
-    const parsed = parseJsonInput(text, "discover input");
+    const parsed = facts.normalizeObservationRecords(parseJsonInput(text, "discover input"));
     records = Array.isArray(parsed) ? parsed : [parsed];
     const problem = observationRecordsProblem(records);
     if (problem) return { ok: false, error: problem };
@@ -693,6 +693,21 @@ async function main(argv) {
   }
   if (command === "swarm-setup") return cmdSwarmSetup(config, options, repo);
   if (command === "release" || command === "keep-alive") {
+    let releasedSlots = [];
+    if (command === "release" && options.releaseSlots) {
+      const records = [];
+      await transaction(config, (state, now) => {
+        const nextSlots = { ...(state.slots || {}) };
+        for (const [id, slot] of Object.entries(nextSlots)) {
+          if (slot?.run !== options.run) continue;
+          records.push(engine.doneHistoryRecord(id, slot, "failed", now));
+          releasedSlots.push(id);
+          delete nextSlots[id];
+        }
+        return { state: { ...state, slots: nextSlots }, result: { ok: true } };
+      });
+      for (const rec of records) store.appendHistory(HOME, rec);
+    }
     const deps = {
       transaction: (fn) => transaction(config, fn),
       decide: (state, now) => engine.decide("release", { config, state, options, now }),
@@ -701,7 +716,8 @@ async function main(argv) {
       hookArgvProblem,
       claimDeadline,
     };
-    return command === "release" ? lifecycle.releaseWithTearDown(deps, { config, options }) : lifecycle.keepAlive(deps, { config, options });
+    const res = command === "release" ? await lifecycle.releaseWithTearDown(deps, { config, options }) : await lifecycle.keepAlive(deps, { config, options });
+    return releasedSlots.length && res && typeof res === "object" ? { ...res, releasedSlots } : res;
   }
   if (command === "handoff" || command === "fetch") {
     const deps = { snapshot: () => snapshot(config), runHook, hookArgvProblem, cwd: process.cwd() };
@@ -718,7 +734,8 @@ async function main(argv) {
   if (command === "doctor") return cmdDoctor(config, options, repo, patch);
   if (command === "done") return cmdDone(config, options);
   if (["report", "cooldown", "clear-cooldown"].includes(command)) return cmdCooldownCommand(command, config, options);
-  const result = await decideWith(command, { config, options, repo, patch });
+  const engineCmd = command === "status" ? "list" : command;
+  const result = await decideWith(engineCmd, { config, options, repo, patch });
   return command === "place" ? lifecycle.annotatePlacement(config, result) : result;
 }
 

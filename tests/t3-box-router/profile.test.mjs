@@ -400,6 +400,10 @@ function fixture(t, { t3Links } = {}) {
     machines: { "home-box": { kind: "always-on", environmentId: "env-home", tags: ["linux"], extraTags: ["mine"], denyTags: ["docker"], maxConcurrent: 3 } },
   }, null, 2), { mode: 0o600 });
   const env = { ...process.env, HOME: dir, T3_BOXES_HOME: boxes, PATH: `${bin}${path.delimiter}${process.env.PATH}` };
+  delete env.T3CODE_CLI_PATH;
+  delete env.T3_ACP_MCP_NODE;
+  delete env.T3_ACP_MCP_ENTRYPOINT;
+  delete env.T3_ACP_MCP_CALL;
   const parse = (p, args) => {
     let json;
     try {

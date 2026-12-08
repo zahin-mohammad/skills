@@ -185,9 +185,9 @@ export function parseClaudeUsage(text, now = Date.now()) {
 
 const lastLine = (s) => String(s || "").trim().split("\n").pop();
 
-function runCli(bin, args, parse) {
+function runCli(bin, args, parse, env = process.env) {
   return new Promise((resolve) => {
-    execFile(bin, args, { cwd: os.tmpdir(), timeout: PROBE_TIMEOUT_MS, maxBuffer: 4 << 20, encoding: "utf8" }, (err, stdout, stderr) => {
+    execFile(bin, args, { cwd: os.tmpdir(), env, timeout: PROBE_TIMEOUT_MS, maxBuffer: 4 << 20, encoding: "utf8" }, (err, stdout, stderr) => {
       if (err && !stdout) {
         resolve({ ok: false, error: err.code === "ENOENT" ? `${bin} not found` : lastLine(stderr) || err.message });
         return;
@@ -251,10 +251,21 @@ function runCodex(bin) {
   });
 }
 
+// An Antigravity ACP harness injects file-token storage flags + an isolated GEMINI_HOME for its own daemon;
+// strip those so standalone `agy` reads the user's normal signed-in CLI profile/keychain instead of prompting.
+function agyProbeEnv(baseEnv = process.env) {
+  if (!baseEnv.AGY_CLI_FORCE_FILE_TOKEN_STORAGE && !baseEnv.AGY_ACP_FORCE_FILE_STORAGE) return baseEnv;
+  const env = { ...baseEnv };
+  delete env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE;
+  delete env.AGY_ACP_FORCE_FILE_STORAGE;
+  delete env.GEMINI_HOME;
+  return env;
+}
+
 const PROBES = {
   antigravity: {
     source: "agy /usage",
-    run: () => runCli(process.env.T3_SWARM_AGY || "agy", ["-p", "/usage", "--output-format", "json", "--print-timeout", "20s"], parseAgyUsage),
+    run: () => runCli(process.env.T3_SWARM_AGY || "agy", ["-p", "/usage", "--output-format", "json", "--print-timeout", "20s"], parseAgyUsage, agyProbeEnv()),
   },
   codex: {
     source: "codex account/rateLimits/read",
@@ -300,19 +311,42 @@ function writeCache(file, data) {
   }
 }
 
+function hasExpiredExhaustedWindow(snapshot, minRemaining = 0.02, now = Date.now()) {
+  if (!snapshot?.ok || !Array.isArray(snapshot.groups)) return false;
+  for (const g of snapshot.groups) {
+    for (const w of g?.windows || []) {
+      if (w.remaining !== null && w.remaining <= minRemaining && w.resetAt && Date.parse(w.resetAt) <= now) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 /**
  * Probe several providers at once (cached when younger than ttlMs, unless listed in `force`).
+ * When staleTtlMs > ttlMs and a cached ok snapshot is between ttlMs and staleTtlMs old (with no
+ * exhausted window whose reset time has already passed), returns it immediately with `stale: true`
+ * and passes those provider names to `onStale(staleProviders)` for a background refresh.
  * Returns { [provider]: snapshot }. Failures are cached too, so a signed-out CLI isn't re-run on every pick.
  */
-export async function readUsage(providers, { cacheFile, ttlMs, force = [] }) {
+export async function readUsage(providers, { cacheFile, ttlMs, staleTtlMs = 0, minRemaining = 0.02, force = [], onStale = null }) {
   const cache = readCache(cacheFile);
   const out = {};
   const fresh = {};
+  const staleProviders = [];
+  const now = Date.now();
   await Promise.all(
     providers.map(async (provider) => {
       const prior = cache[provider];
-      if (!force.includes(provider) && prior?.at && Date.now() - Date.parse(prior.at) < ttlMs) {
+      const age = prior?.at ? now - Date.parse(prior.at) : Infinity;
+      if (!force.includes(provider) && age < ttlMs) {
         out[provider] = { ...prior, cached: true };
+        return;
+      }
+      if (!force.includes(provider) && staleTtlMs > ttlMs && prior?.ok && age < staleTtlMs && !hasExpiredExhaustedWindow(prior, minRemaining, now)) {
+        out[provider] = { ...prior, cached: true, stale: true };
+        staleProviders.push(provider);
         return;
       }
       const res = await PROBES[provider].run();
@@ -321,6 +355,9 @@ export async function readUsage(providers, { cacheFile, ttlMs, force = [] }) {
     })
   );
   if (Object.keys(fresh).length) writeCache(cacheFile, { ...readCache(cacheFile), ...fresh });
+  if (staleProviders.length && typeof onStale === "function") {
+    try { onStale(staleProviders); } catch {}
+  }
   return out;
 }
 

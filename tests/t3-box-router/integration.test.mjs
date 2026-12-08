@@ -21,6 +21,10 @@ function fixture(t) {
   // Intercept discovery even on hosts that have a real T3 CLI installed.
   fs.writeFileSync(path.join(bin, 't3'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
   const env = { ...process.env, HOME: dir, T3_BOXES_HOME: boxes, T3_SWARM_HOME: swarmHome, T3_SWARM_USAGE_PROBES: "off", PATH: `${bin}${path.delimiter}${process.env.PATH}` };
+  delete env.T3CODE_CLI_PATH;
+  delete env.T3_ACP_MCP_NODE;
+  delete env.T3_ACP_MCP_ENTRYPOINT;
+  delete env.T3_ACP_MCP_CALL;
   function git(...args) {
     const p = spawnSync('git', args, { cwd: repo, env, encoding: 'utf8' });
     assert.equal(p.status, 0, p.stderr);
@@ -86,8 +90,8 @@ test('Level 0 subprocess contract with the real swarm CLI', (t) => {
   assert.equal(f.box('done', '--slot', placed.placement.slot.id, '--outcome', 'ok').json.released, true);
   const finish = f.sw('finish', run, '--force').json;
   assert.deepEqual(finish.boxes, [{ label: 'home-box', environmentId: 'env-home' }]);
-  assert.match(finish.next, /Release/);
-  assert.deepEqual(f.box('release', '--run', run).json.kept, ['home-box']);
+  assert.equal(finish.routerRelease.ok, true);
+  assert.deepEqual(finish.routerRelease.kept, ['home-box']);
   assert.deepEqual(f.box('release', '--run', run).json.kept, []);
   assert.equal(f.box('register-payload', '--run', run).status, 1);
   assert.deepEqual(f.box('register-payload', '--run', run, '--clear').json, []);

@@ -113,3 +113,50 @@ test('a cooldown key that blocks several models needs --broad', (t) => {
   const broad = f.swOk('cooldown', 'antigravity', '1h', '--broad');
   assert.ok(broad.affects.length > 1);
 });
+
+test('depth-cap exhaustion (balanced:high) falls back cleanly to heavy:high or balanced:medium unless --strict', (t) => {
+  const f = fixture(t);
+  // Cool down every high-capable balanced model (leaving only cline-pass/glm-5.3 which has maxDepth: medium)
+  f.swOk('cooldown', 'claudeAgent:claude-sonnet-5-5', '1h');
+  f.swOk('cooldown', 'codex:gpt-6.1-terra', '1h');
+  f.swOk('cooldown', 'antigravity:gemini-4-argon', '1h');
+
+  // Escalates tier to heavy:high instead of crashing
+  const escalated = f.swOk('pick-worker', 'balanced:high');
+  assert.equal(escalated.requested, 'balanced:high');
+  assert.equal(escalated.tier, 'heavy');
+  assert.equal(escalated.depth, 'high');
+  assert.equal(escalated.fallback.from, 'balanced:high');
+  assert.equal(escalated.fallback.to, 'heavy:high');
+
+  // --strict refuses the fallback
+  const strict = f.sw('pick-worker', 'balanced:high', '--strict');
+  assert.equal(strict.status, 1);
+  assert.match(strict.json.error, /No eligible worker for balanced:high/);
+
+  // If heavy is also unavailable, clamps depth to balanced:medium
+  f.swOk('cooldown', 'claudeAgent:claude-opus-5-5', '1h');
+  f.swOk('cooldown', 'codex:gpt-6.2-sol', '1h');
+  f.swOk('cooldown', 'antigravity:gemini-4-neon', '1h');
+  const clamped = f.swOk('pick-worker', 'balanced:high');
+  assert.equal(clamped.tier, 'balanced');
+  assert.equal(clamped.depth, 'medium');
+  assert.equal(clamped.model, 'cline-pass/glm-5.3');
+  assert.equal(clamped.fallback.to, 'balanced:medium');
+});
+
+test('--no-brief and --compact shrink pick-workers output dramatically', (t) => {
+  const f = fixture(t);
+  const full = f.sw('pick-workers', 'heavy:high', 'balanced:medium', 'fast:low');
+  const noBrief = f.sw('pick-workers', 'heavy:high', 'balanced:medium', 'fast:low', '--no-brief');
+  const compact = f.sw('pick-workers', 'heavy:high', 'balanced:medium', 'fast:low', '--compact');
+  assert.equal(full.status, 0);
+  assert.equal(noBrief.status, 0);
+  assert.equal(compact.status, 0);
+  assert.ok(full.json.workerBrief);
+  assert.equal(noBrief.json.workerBrief, undefined);
+  assert.ok(noBrief.json.workerBriefPath);
+  assert.equal(compact.json.workerBrief, undefined);
+  assert.equal(compact.json.picks[0].candidates, undefined);
+  assert.ok(compact.stdout.length < full.stdout.length / 2, `expected compact (${compact.stdout.length}B) < half of full (${full.stdout.length}B)`);
+});

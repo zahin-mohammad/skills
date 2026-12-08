@@ -9,7 +9,9 @@
  *   - activeLease(router, runId)    -> the run's unexpired lease, else null
  *   - routerScript(router, skillDir)-> path of box-router.mjs to call, else null
  *   - routerPlace(script, opts)     -> one `box-router place --count 1` booking, or { ok:false, error, ... }
- *   - routerRelease(script, slotId) -> `done --slot <id> --outcome ok` (rolls back a booking we won't use)
+ *   - routerDone(script, slot, opts)-> `done --slot <id> --outcome ok|failed|unreachable`
+ *   - routerRelease(script, slotId) -> alias for `routerDone(..., { outcome: "ok" })`
+ *   - routerReleaseRun(script, run) -> `release --run <runId> [--release-slots]`
  */
 
 import { spawnSync } from "node:child_process";
@@ -71,11 +73,16 @@ function run(script, args, timeoutMs) {
  * Book one placement for one worker. Returns { ok:true, placement, target, briefAddendum, notes[] } or the
  * router's own failure envelope (needsObservation, skipped, error) with ok:false.
  */
-export function routerPlace(script, { run: runId, provider, base, place = null, readOnly = false, timeoutMs = 60_000 }) {
+export function routerPlace(script, { run: runId, provider, base, place = null, needs = null, prefers = null, readOnly = false, timeoutMs = 60_000 }) {
   const args = ["place", "--run", runId, "--count", "1"];
   if (provider) args.push("--provider", provider);
   if (base) args.push("--base", base);
   if (place) args.push("--place", place);
+  const csv = (v) => (Array.isArray(v) ? v.filter(Boolean).join(",") : typeof v === "string" ? v.trim() : "");
+  const needsCsv = csv(needs);
+  const prefersCsv = csv(prefers);
+  if (needsCsv) args.push("--needs", needsCsv);
+  if (prefersCsv) args.push("--prefers", prefersCsv);
   const notes = [];
   let res = run(script, readOnly ? [...args, "--read-only"] : args, timeoutMs);
   // Any refusal that names the flag (a "Phase 2 flag", or "place does not accept --read-only") means this
@@ -90,7 +97,21 @@ export function routerPlace(script, { run: runId, provider, base, place = null, 
   return { ok: true, placement: one.placement, target: one.target || {}, briefAddendum: one.briefAddendum || null, notes };
 }
 
-export function routerRelease(script, slotId, timeoutMs = 30_000) {
+export function routerDone(script, slotId, { outcome = "ok", minCooldown = null, timeoutMs = 30_000 } = {}) {
   if (!slotId) return { ok: true, released: false };
-  return run(script, ["done", "--slot", slotId, "--outcome", "ok"], timeoutMs);
+  const args = ["done", "--slot", slotId, "--outcome", outcome];
+  if (minCooldown) args.push("--min-cooldown", String(minCooldown));
+  return run(script, args, timeoutMs);
+}
+
+export function routerRelease(script, slotId, timeoutMs = 30_000) {
+  return routerDone(script, slotId, { outcome: "ok", timeoutMs });
+}
+
+export function routerReleaseRun(script, runId, { releaseSlots = true, keep = false, timeoutMs = 60_000 } = {}) {
+  if (!runId) return { ok: true, skipped: true };
+  const args = ["release", "--run", runId];
+  if (releaseSlots) args.push("--release-slots");
+  if (keep) args.push("--keep");
+  return run(script, args, timeoutMs);
 }

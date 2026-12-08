@@ -16,14 +16,15 @@
  */
 
 import crypto from "node:crypto";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { acquireLock, releaseLock, withLockSync } from "./swarm-lock.mjs";
 import { OUTCOMES, applyOutcome, decayFactor, decayTable, normalizeOutcome, appendHistory } from "./swarm-outcomes.mjs";
-import { readRouter, routerCooldown, activeLease, routerScript, routerPlace, routerRelease } from "./swarm-router.mjs";
+import { readRouter, routerCooldown, activeLease, routerScript, routerPlace, routerDone, routerRelease, routerReleaseRun } from "./swarm-router.mjs";
+import { draftConfigFromCapabilities } from "./swarm-setup.mjs";
 import {
   acpBridgeAvailable,
   callAcpMcp,
@@ -96,6 +97,9 @@ const KNOWN_COMMANDS = new Set([
   "status-schedule",
   "dispatched",
   "watchdog",
+  "render-brief",
+  "draft-config",
+  "_refresh-usage",
 ]);
 const DEFAULT_BUCKET_ALIASES = {
   "openai-codex": "codex",
@@ -144,13 +148,36 @@ const usageSnapshots = {};
 const numDefault = (v, d) => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : d);
 const usageMinRemaining = (config = activeConfig) => numDefault(config?.defaults?.usageMinRemaining, 0.02);
 const usageTtlMs = (config = activeConfig) => numDefault(config?.defaults?.usageTtlMinutes, 5) * 60_000;
+const usageStaleMs = (config = activeConfig) => numDefault(config?.defaults?.usageStaleMinutes, 30) * 60_000;
 const transientQuotaMinutes = (config = activeConfig) => numDefault(config?.defaults?.transientQuotaMinutes, 15);
 
-async function prefetchUsage(config, { force = [] } = {}) {
+function spawnUsageRefresh(providers, configPath) {
+  if (!providers.length) return;
+  try {
+    const args = [SCRIPT_PATH, "_refresh-usage", "--providers", providers.join(",")];
+    if (configPath) args.push("--config", configPath);
+    const child = spawn(process.execPath, args, { detached: true, stdio: "ignore", env: process.env });
+    child.unref();
+  } catch {
+    // best-effort background refresh
+  }
+}
+
+async function prefetchUsage(config, { force = [], sync = false, configPath = null } = {}) {
   const used = new Set(configuredEntries(config).map(({ entry }) => entry.provider));
   const providers = probedProviders().filter((p) => used.has(p) && probeEnabled(config, p));
   if (!providers.length) return;
-  const snaps = await readUsage(providers, { cacheFile: USAGE_PATH, ttlMs: usageTtlMs(config), force });
+  const freshFlag = cliFlags.fresh === true;
+  const effectiveForce = freshFlag ? providers : force;
+  const staleTtlMs = sync || freshFlag || effectiveForce.length ? 0 : usageStaleMs(config);
+  const snaps = await readUsage(providers, {
+    cacheFile: USAGE_PATH,
+    ttlMs: usageTtlMs(config),
+    staleTtlMs,
+    minRemaining: usageMinRemaining(config),
+    force: effectiveForce,
+    onStale: (staleProviders) => spawnUsageRefresh(staleProviders, configPath),
+  });
   for (const [provider, snap] of Object.entries(snaps)) {
     usageSnapshots[provider] = snap;
     if (!snap.ok) hookWarnings.push(`The ${provider} usage probe failed (${snap.error}); its quota isn't checked until it works.`);
@@ -190,8 +217,8 @@ function ensureDir(dir) {
   fs.mkdirSync(dir, { recursive: true });
 }
 
-function out(obj, exitCode = 0) {
-  process.stdout.write(JSON.stringify(obj, null, 2) + "\n");
+function out(obj, exitCode = 0, { compact = false } = {}) {
+  process.stdout.write((compact ? JSON.stringify(obj) : JSON.stringify(obj, null, 2)) + "\n");
   process.exitCode = exitCode;
 }
 
@@ -801,7 +828,26 @@ function buildTarget(config, entry, depth) {
 }
 
 // Flags that never take a value, so `--force-wave fast:low` keeps fast:low as a positional.
-const BOOLEAN_FLAGS = new Set(["force-wave", "read-only", "force", "delete-remote-branch", "help", "broad", "no-fetch"]);
+const BOOLEAN_FLAGS = new Set([
+  "force-wave",
+  "read-only",
+  "force",
+  "delete-remote-branch",
+  "help",
+  "broad",
+  "no-fetch",
+  "compact",
+  "no-brief",
+  "strict",
+  "fallback",
+  "fresh",
+  "no-capabilities",
+  "no-router-done",
+  "keep-boxes",
+  "write",
+  "inline-brief",
+  "stdout",
+]);
 function parseFlags(argv) {
   const positional = [];
   const flags = {};
@@ -1256,9 +1302,43 @@ function singleBucketInfo(buckets, scope) {
 
 async function selectOneWorker(config, health, tier, depth, avoidSet, excludeSet, batchCounts, where = {}) {
   const { envs, run: placeRun } = runPlaces();
-  const { pool, eligible, skipped } = await eligibleWorkers(config, health, tier, depth, excludeSet, where);
+  let effectiveTier = tier;
+  let effectiveDepth = depth;
+  let fallbackInfo = null;
+  let { pool, eligible, skipped } = await eligibleWorkers(config, health, tier, depth, excludeSet, where);
   if (pool.length === 0) {
     return { ok: false, error: `No workers configured for tier "${tier}".` };
+  }
+  if (eligible.length === 0 && !where.strict) {
+    const depthCapped = skipped.some((s) => /(?:depth_cap|maxDepth)/i.test(String(s.reason)));
+    if (depthCapped || where.fallback) {
+      const tierIdx = VALID_TIERS.indexOf(tier); // ["heavy", "balanced", "fast"] -> lower index = stronger
+      const higherTiers = VALID_TIERS.slice(0, tierIdx).reverse(); // balanced -> [heavy], fast -> [balanced, heavy]
+      const lowerDepths = DEPTH_ORDER.slice(0, DEPTH_ORDER.indexOf(depth)).reverse();
+      const ladder = [
+        ...higherTiers.map((t) => ({ t, d: depth, why: depthCapped ? `No ${tier} model supports depth "${depth}" (maxDepth cap); escalated tier` : `No eligible worker in ${tier}:${depth}; escalated tier` })),
+        ...lowerDepths.map((d) => ({ t: tier, d, why: depthCapped ? `No ${tier} model supports depth "${depth}" (maxDepth cap); clamped depth` : `No eligible worker in ${tier}:${depth}; clamped depth` })),
+      ];
+      if (where.fallback) {
+        const lowerTiers = VALID_TIERS.slice(tierIdx + 1);
+        for (const t of lowerTiers) {
+          ladder.push({ t, d: depth, why: `No eligible worker in ${tier}:${depth}; fell back to ${t}` });
+          for (const d of lowerDepths) ladder.push({ t, d, why: `No eligible worker in ${tier}:${depth}; fell back to ${t}:${d}` });
+        }
+      }
+      for (const step of ladder) {
+        const attempt = await eligibleWorkers(config, health, step.t, step.d, excludeSet, where);
+        if (attempt.eligible.length > 0) {
+          effectiveTier = step.t;
+          effectiveDepth = step.d;
+          pool = attempt.pool;
+          eligible = attempt.eligible;
+          skipped = attempt.skipped;
+          fallbackInfo = { from: `${tier}:${depth}`, to: `${step.t}:${step.d}`, reason: step.why };
+          break;
+        }
+      }
+    }
   }
   if (eligible.length === 0) {
     const other = VALID_TIERS.filter((t) => t !== tier && (config.workers?.[t] || []).length);
@@ -1266,7 +1346,7 @@ async function selectOneWorker(config, health, tier, depth, avoidSet, excludeSet
       ok: false,
       error: `No eligible worker for ${tier}:${depth}.`,
       skipped,
-      hint: `Pick another tier or depth (${other.map((t) => `${t}:${depth}`).join(", ") || "none configured"}) rather than retrying this one; a model T3 refused to dispatch is reported --outcome unavailable and stays out for ${UNAVAILABLE_HOURS} h.`,
+      hint: `Pick another tier or depth (${other.map((t) => `${t}:${depth}`).join(", ") || "none configured"}) rather than retrying this one (or pass --fallback); a model T3 refused to dispatch is reported --outcome unavailable and stays out for ${UNAVAILABLE_HOURS} h.`,
     };
   }
   weighEligible(config, health, eligible, avoidSet);
@@ -1284,7 +1364,7 @@ async function selectOneWorker(config, health, tier, depth, avoidSet, excludeSet
   }
 
   const live = new Set(pool.filter((e) => e?.provider && e?.model).map(entryId));
-  const credits = (health.credits.workers[tier] ||= {});
+  const credits = (health.credits.workers[effectiveTier] ||= {});
   for (const id of Object.keys(credits)) if (!live.has(id)) delete credits[id];
   const { chosen } = swrrPick(
     credits,
@@ -1293,13 +1373,14 @@ async function selectOneWorker(config, health, tier, depth, avoidSet, excludeSet
   );
   if (batchCounts) batchCounts.set(chosen.bucket, (batchCounts.get(chosen.bucket) || 0) + 1);
 
-  const { target, depthDropped } = buildTarget(config, chosen.entry, depth);
+  const { target, depthDropped } = buildTarget(config, chosen.entry, effectiveDepth);
   const round = (n) => Math.round(n * 1000) / 1000;
   const decayed = Object.fromEntries(eligible.filter((c) => c.decay).map((c) => [entryId(c.entry), c.decay]));
   const pick = {
     ok: true,
-    tier,
-    depth,
+    tier: effectiveTier,
+    depth: effectiveDepth,
+    ...(fallbackInfo ? { requested: `${tier}:${depth}`, fallback: fallbackInfo } : {}),
     provider: chosen.entry.provider,
     model: chosen.entry.model,
     bucket: chosen.bucket,
@@ -1311,7 +1392,7 @@ async function selectOneWorker(config, health, tier, depth, avoidSet, excludeSet
     ...(capRelaxed ? { capRelaxed: true } : {}),
     ...(Object.keys(decayed).length ? { outcomeDecay: decayed } : {}),
     eligibleBuckets: effectiveBuckets(eligible),
-    ...singleBucketInfo(effectiveBuckets(eligible), tier),
+    ...singleBucketInfo(effectiveBuckets(eligible), effectiveTier),
   };
   const usageBlocked = skipped.filter((x) => String(x.reason).startsWith("usage:"));
   if (usageBlocked.length) pick.usageBlocked = usageBlocked;
@@ -1357,14 +1438,26 @@ const boardFilePath = (runId) => path.join(RUNS_DIR, `${runId}.board.md`);
 const runLedgerPath = (runId) => path.join(RUNS_DIR, `${path.basename(String(runId), ".md")}.md`);
 
 // Workstream names of a run, from its ledger files (works for active runs).
+function isWorkstreamLedgerFile(filePath) {
+  try {
+    const head = fs.readFileSync(filePath, "utf8").slice(0, 600);
+    return /^-\s*\*\*Workstream:\*\*/m.test(head);
+  } catch {
+    return false;
+  }
+}
+
 function runStreams(runId) {
-  if (!fs.existsSync(RUNS_DIR)) return [];
+  if (!fs.existsSync(RUNS_DIR) || !fs.existsSync(boardFilePath(runId))) return [];
   const prefix = `${runId}.`;
   return fs
     .readdirSync(RUNS_DIR)
     .filter((f) => f.startsWith(prefix) && f.endsWith(".md") && f !== `${runId}.board.md`)
+    .filter((f) => {
+      const s = f.slice(prefix.length, -3);
+      return s && !s.includes(".") && isWorkstreamLedgerFile(path.join(RUNS_DIR, f));
+    })
     .map((f) => f.slice(prefix.length, -3))
-    .filter((s) => s && !s.includes("."))
     .sort();
 }
 
@@ -1729,7 +1822,7 @@ function ledgerRow(pick) {
  * Any failure rolls back router bookings and saves nothing.
  */
 async function pickWave(config, health, specs, opts) {
-  const { avoidSet, excludeSet, readOnly = false, forceWave = false } = opts;
+  const { avoidSet, excludeSet, readOnly = false, forceWave = false, needs = null, prefers = null, strict = false, fallback = false } = opts;
   const run = currentRun();
   const stream = run ? currentStream() : null;
   const waveKey = waveKeyOf(run, stream);
@@ -1753,13 +1846,13 @@ async function pickWave(config, health, specs, opts) {
       rollback();
       return { ok: false, error: parsed.error };
     }
-    const pick = await selectOneWorker(config, health, parsed.tier, parsed.depth, avoidSet, excludeSet, batchCounts, { place, envBatch, delegate });
+    const pick = await selectOneWorker(config, health, parsed.tier, parsed.depth, avoidSet, excludeSet, batchCounts, { place, envBatch, delegate, strict, fallback });
     if (!pick.ok) {
       rollback();
       return pick;
     }
     if (delegate) {
-      const placed = routerPlace(script, { run, provider: pick.provider, base, place: place === "box" ? "box" : null, readOnly });
+      const placed = routerPlace(script, { run, provider: pick.provider, base, place: place === "box" ? "box" : null, needs, prefers, readOnly });
       if (!placed.ok) {
         rollback();
         const { ok: _ok, ...rest } = placed;
@@ -2161,37 +2254,37 @@ Commands:
   status                                   Show leads, resolved buckets, cooldowns & recent runs
   init <slug> [--goal "..."] [--streams a,b]  Create the run ledger; --streams adds one Lead per workstream
                                            (a ledger + branch each, and a board the Leads coordinate on)
-  finish <run-id> [--force] [--delete-remote-branch]
+  finish <run-id> [--force] [--delete-remote-branch] [--keep-boxes]
                                            Archive a run (and its workstream ledgers/board) once Status: COMPLETE;
-                                           returns cleanupHints; --delete-remote-branch deletes origin's
-                                           swarm/<run-id> branches that are merged into the base
-  pick-lead [--run id] [--stream s] [--depth high] [--failover-reason quota|<why> [--reset <dur|ISO>]]
-                                           Pick the Lead (heavy pool as fallback); --run makes it stick to a run,
-                                           --stream to one workstream of it (prefers a model no other stream uses).
-                                           Buckets with a recent quota error are used only when nothing else is
-                                           healthy. --failover-reason replaces the run's current Lead (quota also
-                                           records the error and a cooldown until --reset)
-  pick-worker <tier[:depth]> [--avoid b]   Pick one worker by quota weight (and, with boxes, where it runs)
-  pick-workers <spec>... [--avoid b]       Pick a wave of workers in one call (spread over the run's boxes, if any)
+                                           auto-releases t3-box-router leases (unless --keep-boxes) and cleans up
+                                           status/watchdog schedules; returns cleanupHints
+  pick-lead [--run id] [--stream s] [--depth high] [--inline-brief] [--failover-reason quota|<why> [--reset <dur|ISO>]]
+                                           Pick the Lead (heavy pool as fallback) and auto-render its brief to
+                                           <run>.lead-brief.md; --run sticks to a run, --stream to a workstream
+  render-brief --run <id> [--stream s] [--stdout]
+                                           Render/refresh the Lead brief with all placeholders filled in
+  draft-config [--capabilities <file|->] [--write]
+                                           Auto-draft or refresh config.json from live orchestrator_capabilities
+  pick-worker <tier[:depth]> [--avoid b] [--needs tags] [--prefers tags] [--compact] [--no-brief] [--fallback|--strict]
+                                           Pick one worker by quota weight (auto-books via box-router if leased)
+  pick-workers <spec>... [--avoid b] [--needs tags] [--prefers tags] [--compact] [--no-brief] [--fallback|--strict]
+                                           Pick a wave of workers in one call (use --compact on waves to keep JSON tiny)
   dispatched --slot <waveSlot> --thread <childThreadId> [--branch b] [--worktree p] [--task id]
-                                           Record a dispatched worker so the watchdog can find its thread,
-                                           branch and worktree (run after each delegate_task)
+  dispatched [--run <id>] <slot>=<thread>[@<branch>] ...
+                                           Record one or a whole wave of dispatched workers for the watchdog
   watchdog [check] --run <id> [--since 30m|ISO] [--stall <min>] [--repo <path>] [--no-fetch]
                                            Read-only: what landed since --since, which workers are active,
                                            stalled (quiet --stall min, no live job) or unverified; verdict
                                            PROGRESS|WORKING|IDLE|STALLED, update lines and a prod for the Lead
   watchdog arm|disarm --run <id> [--scheduled-task <id>] [--every-ms <ms>]
                                            The Lead's 15-minute self-wake (schedule_task bound to its thread)
-  report --model <provider:model> --outcome done|blocked|quota|unavailable [--run id] [--stream s] [--slot waveSlot]
-         [--reset <dur|ISO>] [--reason "..."]
-                                           Record a delegate's outcome (health.outcomes + history.jsonl) and free
-                                           its wave slot. quota: cooldown on that model until --reset, a recent
-                                           quota error on its bucket, and, if it was the run's Lead dispatched
-                                           under 5 minutes ago, the next Lead pick (turn credit returned).
-                                           unavailable: T3 refused the dispatch (model not advertised): that
-                                           model is skipped for 24 h and doctor flags it
-  doctor [--capabilities <file|->]         With orchestrator_capabilities JSON, flags config models the
-                                           provider doesn't advertise
+  report --model <provider:model> --outcome done|blocked|quota|unavailable [--run id] [--slot waveSlot]
+  report [--run <id>] <slot>=<outcome>[@<provider:model>] ... | --batch <json|->
+                                           Record one or a whole wave of outcomes, free wave slots, and
+                                           auto-release matching t3-box-router bookings (opt out: --no-router-done)
+  doctor [--capabilities <file|->] [--fresh] [--no-capabilities]
+                                           Validate config, usage (SWR-cached; --fresh forces live probe), and
+                                           live orchestrator_capabilities via ACP bridge when available
   clear-outcomes [<provider:model>]        Reset outcome stats (and the weight decay they cause)
   post <run-id> --from <stream> [--to s|all] [--kind k] [--paths "a,b"] "text"
                                            Post to the run's board: claim|release|contract|ack|ask|answer|note|done.
@@ -2839,13 +2932,23 @@ load then; prefer Mode 1 or solo.
     const baseBranch = fs.readFileSync(src, "utf8").match(/\*\*Git Base:\*\* `([^`@]+)@/)?.[1] || null;
     const viewerStopped = stopViewer(runIdOf);
     const leadWatchdog = readWorkerRecords(RUNS_DIR, runIdOf).leadWatchdog;
+    let watchdogDeleted = false;
+    if (leadWatchdog?.scheduledTaskId && acpBridgeAvailable()) {
+      const del = callAcpMcp("delete_scheduled_task", { scheduledTaskId: leadWatchdog.scheduledTaskId });
+      if (del.ok) watchdogDeleted = true;
+    }
     const scheduleStop = stopStatusSchedule(runIdOf);
-    // The run's boxes, so the Coordinator lets them go through the box skill that brought them up.
+    // The run's boxes, and auto-release any t3-box-router lease unless --keep-boxes is set.
     const runBoxes = readLease(runIdOf)?.machines || [];
+    let routerReleaseResult = null;
+    if (!flags["keep-boxes"] && activeLease(router(), runIdOf)) {
+      const rScript = routerScript(router(), SKILL_DIR);
+      if (rScript) routerReleaseResult = routerReleaseRun(rScript, runIdOf, { releaseSlots: true });
+    }
     ensureDir(ARCHIVE_DIR);
     const dest = path.join(ARCHIVE_DIR, path.basename(fileName));
     fs.renameSync(src, dest);
-    // Companion files (e.g. <run-id>.findings-review.txt) move with the ledger.
+    // Companion files (e.g. <run-id>.findings-review.txt, <run-id>.lead-brief.md) move with the ledger.
     const prefix = `${path.basename(fileName, ".md")}.`;
     const companions = fs
       .readdirSync(RUNS_DIR)
@@ -2867,6 +2970,7 @@ load then; prefer Mode 1 or solo.
     });
     const hints = cleanupHints(runIdOf, baseBranch);
     const remoteBranches = flags["delete-remote-branch"] ? deleteRemoteBranches(runIdOf, baseBranch) : null;
+    const autoReleased = routerReleaseResult?.ok === true;
     out({
       ok: true,
       archivedTo: dest,
@@ -2877,18 +2981,99 @@ load then; prefer Mode 1 or solo.
       ...(companions.length ? { companions } : {}),
       ...(streamStatuses.length ? { streams: streamStatuses } : {}),
       ...(viewerStopped !== null ? { viewerStopped } : {}),
-      ...(leadWatchdog?.scheduledTaskId ? { pendingWatchdogDelete: { scheduledTaskId: leadWatchdog.scheduledTaskId, hint: "The Lead didn't disarm its watchdog: call delete_scheduled_task with this scheduledTaskId." } } : {}),
+      ...(watchdogDeleted
+        ? { watchdogDeleted: true, watchdogScheduledTaskId: leadWatchdog.scheduledTaskId }
+        : leadWatchdog?.scheduledTaskId
+          ? { pendingWatchdogDelete: { scheduledTaskId: leadWatchdog.scheduledTaskId, hint: "The Lead didn't disarm its watchdog: call delete_scheduled_task with this scheduledTaskId." } }
+          : {}),
       ...(scheduleStop?.deleted === true
         ? { scheduleDeleted: true, scheduledTaskId: scheduleStop.scheduledTaskId }
         : scheduleStop
           ? { pendingScheduleDelete: scheduleStop }
           : {}),
+      ...(routerReleaseResult ? { routerRelease: routerReleaseResult } : {}),
       ...(runBoxes.length
-        ? { boxes: runBoxes.map((m) => ({ label: m.label, environmentId: m.environmentId })), next: `Release these boxes through the box skill that brought them up, for run ${path.basename(fileName, ".md")}.` }
+        ? {
+            boxes: runBoxes.map((m) => ({ label: m.label, environmentId: m.environmentId })),
+            ...(autoReleased ? {} : { next: `Release these boxes through the box skill that brought them up, for run ${runIdOf}.` }),
+          }
         : {}),
       runStatus,
       ...(runStatus !== "COMPLETE" ? { forced: true } : {}),
     });
+    return;
+  }
+
+  // Background SWR usage refresh worker (spawned detached by prefetchUsage).
+  if (cmd === "_refresh-usage") {
+    const loadedRef = loadConfig(flags.config);
+    if (!loadedRef.ok) return;
+    activeConfig = loadedRef.config;
+    const requested = typeof flags.providers === "string"
+      ? flags.providers.split(",").map((s) => s.trim()).filter(Boolean)
+      : probedProviders();
+    const valid = requested.filter((p) => probedProviders().includes(p) && probeEnabled(loadedRef.config, p));
+    if (valid.length) await readUsage(valid, { cacheFile: USAGE_PATH, ttlMs: 0, force: valid });
+    return;
+  }
+
+  // draft-config: auto-draft or refresh ~/.t3/swarm/config.json from live orchestrator_capabilities
+  // (via ACP MCP bridge or --capabilities <file|->). Works even before config.json exists.
+  if (cmd === "draft-config") {
+    let caps = null;
+    let source = null;
+    if (flags.capabilities !== undefined) {
+      const read = readCapabilities(flags.capabilities);
+      if (read.error) {
+        out({ ok: false, error: read.error }, 1);
+        return;
+      }
+      caps = read.docs;
+      source = flags.capabilities === "-" ? "stdin" : String(flags.capabilities);
+    } else if (acpBridgeAvailable()) {
+      const r = callAcpMcp("orchestrator_capabilities", {}, { timeoutMs: 10_000 });
+      if (!r.ok) {
+        out({ ok: false, error: `Could not read live orchestrator_capabilities via ACP bridge (${r.error}). Pass --capabilities <file|-> instead.` }, 1);
+        return;
+      }
+      caps = [r.result];
+      source = "acp-mcp-call";
+    } else {
+      out({ ok: false, error: "Pass --capabilities <file|-> (saved orchestrator_capabilities JSON) or run inside T3 Code with the ACP bridge." }, 1);
+      return;
+    }
+    const existingLoaded = loadConfig(flags.config);
+    const existing = existingLoaded.ok ? existingLoaded.config : null;
+    const drafted = draftConfigFromCapabilities(caps, { existing, scriptPath: SCRIPT_PATH });
+    if (!drafted.ok) {
+      out(drafted, 1);
+      return;
+    }
+    const validation = validateConfig(drafted.draft);
+    const targetPath = typeof flags.config === "string" ? path.resolve(flags.config) : DEFAULT_CONFIG_PATH;
+    let written = false;
+    if (flags.write === true) {
+      if (validation.errors.length) {
+        out({ ok: false, error: "Drafted config has validation errors; nothing written.", validation, draft: drafted.draft }, 1);
+        return;
+      }
+      atomicWriteJson(targetPath, drafted.draft);
+      written = true;
+    }
+    out({
+      ok: validation.errors.length === 0,
+      source,
+      configPath: targetPath,
+      updatedExisting: Boolean(existing),
+      written,
+      providersDiscovered: drafted.providersDiscovered,
+      pruned: drafted.pruned,
+      added: drafted.added,
+      ...(drafted.skipped?.length ? { skipped: drafted.skipped } : {}),
+      validation,
+      draft: drafted.draft,
+      ...(written ? {} : { next: `Review draft with the user, then pass --write to save to ${targetPath} and run doctor.` }),
+    }, validation.errors.length === 0 ? 0 : 1);
     return;
   }
 
@@ -2961,7 +3146,7 @@ load then; prefer Mode 1 or solo.
 
   if (cmd === "doctor") {
     const { errors, warnings } = validateConfig(config);
-    await prefetchUsage(config);
+    await prefetchUsage(config, { configPath });
     const usage = {};
     for (const [provider, snap] of Object.entries(usageSnapshots)) {
       usage[provider] = summarizeUsage(snap);
@@ -2972,8 +3157,13 @@ load then; prefer Mode 1 or solo.
     let capabilityCheck = null;
     if (flags.capabilities !== undefined) {
       capabilityCheck = checkCapabilities(config, readCapabilities(flags.capabilities));
+    } else if (flags["no-capabilities"] !== true && acpBridgeAvailable()) {
+      const liveCaps = callAcpMcp("orchestrator_capabilities", {}, { timeoutMs: 8_000 });
+      if (liveCaps.ok) capabilityCheck = { ...checkCapabilities(config, { docs: [liveCaps.result] }), source: "acp-mcp-call" };
+    }
+    if (capabilityCheck) {
       if (capabilityCheck.error) warnings.push(`--capabilities: ${capabilityCheck.error}`);
-      for (const m of capabilityCheck.notAdvertised || []) warnings.push(`${m.id} is in config but ${m.provider} doesn't advertise it (orchestrator_capabilities): every dispatch to it is refused. Remove or replace it through t3-swarm-setup.`);
+      for (const m of capabilityCheck.notAdvertised || []) warnings.push(`${m.id} is in config but ${m.provider} doesn't advertise it (orchestrator_capabilities): every dispatch to it is refused. Remove or replace it through t3-swarm-setup (or swarm.mjs draft-config --write).`);
       for (const m of capabilityCheck.providerUnavailable || []) warnings.push(`${m.id}: provider ${m.provider} ${m.why}.`);
     }
     const writable = checkWritable(SWARM_HOME);
@@ -3309,7 +3499,7 @@ ${streams.map((st) => `- ${st} | ledger: \`${streamLedgerPath(runId, st)}\` | br
       out({ ok: false, error: `Run ${runId} has no workstream "${stream}". Known: ${runStreams(runId).join(", ") || "none"}.` }, 1);
       return;
     }
-    await prefetchUsage(config);
+    await prefetchUsage(config, { configPath });
     const res = await withHealth(async (health) => {
       // The integration pass merges what the workstreams built, so it waits until the board is settled:
       // every workstream COMPLETE, every contract owned and acked, no open asks. Checked on the first
@@ -3398,6 +3588,11 @@ ${streams.map((st) => `- ${st} | ledger: \`${streamLedgerPath(runId, st)}\` | br
       const leadCands = healthy.map((h) => ({ bucket: h.bucket, base: h.weight > 0 ? Math.max(1, h.weight) : 0 }));
       const collapse = singleBucketInfo(effectiveBuckets([...leadCands, ...workerCands]), "Lead and worker");
 
+      const renderedBrief =
+        runId && fs.existsSync(scopeLedger(runId, stream))
+          ? renderLeadBriefFile({ runId, stream, config, configPath, leadBucket: chosen.bucket })
+          : null;
+
       return {
         save: choice.changed || Boolean(quotaRecord) || Boolean(failoverReason),
         payload: withHookWarnings({
@@ -3429,6 +3624,8 @@ ${streams.map((st) => `- ${st} | ledger: \`${streamLedgerPath(runId, st)}\` | br
           configSource,
           scriptPath: SCRIPT_PATH,
           leadBriefPath: path.join(REFERENCES_DIR, "lead-brief.md"),
+          ...(renderedBrief ? { renderedLeadBriefPath: renderedBrief.path } : {}),
+          ...(renderedBrief && flags["inline-brief"] === true ? { leadBrief: renderedBrief.text } : {}),
           workerBriefPath: path.join(REFERENCES_DIR, "worker-brief.md"),
         }),
       };
@@ -3437,89 +3634,83 @@ ${streams.map((st) => `- ${st} | ledger: \`${streamLedgerPath(runId, st)}\` | br
     return;
   }
 
+  if (cmd === "render-brief") {
+    const runId = typeof flags.run === "string" ? flags.run : currentRun();
+    const stream = typeof flags.stream === "string" ? slugify(flags.stream).slice(0, 24) : currentStream();
+    if (!runId || !fs.existsSync(scopeLedger(runId, stream))) {
+      out({ ok: false, error: "Usage: swarm.mjs render-brief --run <runId> [--stream <name>] [--bucket <leadBucket>] [--stdout]" }, 1);
+      return;
+    }
+    const health = loadHealthLocked();
+    const pickKey = waveKeyOf(runId, stream);
+    const priorLead = health.ok ? health.health.leadPicks?.[pickKey] : null;
+    let leadBucket = typeof flags.bucket === "string" && flags.bucket.trim() ? flags.bucket.trim() : null;
+    if (!leadBucket && priorLead?.id) {
+      const colon = priorLead.id.indexOf(":");
+      const entry = { provider: priorLead.id.slice(0, colon), model: priorLead.id.slice(colon + 1) };
+      leadBucket = getBucket(config, entry);
+    }
+    const rendered = renderLeadBriefFile({ runId, stream, config, configPath, leadBucket: leadBucket || "<LEAD_BUCKET>" });
+    if (!rendered) {
+      out({ ok: false, error: "Could not render lead-brief.md." }, 1);
+      return;
+    }
+    if (flags.stdout === true) {
+      process.stdout.write(rendered.text);
+      return;
+    }
+    out({ ok: true, run: runId, ...(stream ? { stream } : {}), renderedLeadBriefPath: rendered.path, leadBucket: leadBucket || null });
+    return;
+  }
+
   if (cmd === "report") {
-    const id = typeof flags.model === "string" ? flags.model.trim() : "";
-    let outcome = typeof flags.outcome === "string" ? flags.outcome.trim().toLowerCase() : "";
-    if (!id.includes(":") || !(OUTCOMES.includes(outcome) || outcome === "unavailable")) {
-      out({ ok: false, error: `Usage: swarm.mjs report --model <provider:model> --outcome ${OUTCOMES.join("|")}|unavailable [--run <runId>] [--stream <name>] [--slot <waveSlot>] [--reset <duration|ISO>] [--reason "..."]` }, 1);
-      return;
-    }
-    // A dispatch T3 refused because the provider doesn't offer the model is not a work outcome: say so once and
-    // keep that model out of picks, instead of decaying its weight one "blocked" at a time.
-    if (outcome === "blocked" && typeof flags.reason === "string" && NOT_ADVERTISED_RE.test(flags.reason)) outcome = "unavailable";
-    const reset = parseReset(flags.reset);
-    if (reset.error) {
-      out({ ok: false, error: reset.error }, 1);
-      return;
-    }
     const runId = currentRun();
     const stream = runId ? currentStream() : null;
-    const slot = typeof flags.slot === "string" ? flags.slot : null;
-    const reason = typeof flags.reason === "string" ? flags.reason : null;
-    const known = configuredEntries(config).some(({ entry }) => entryId(entry) === id);
-    // A quota error on a probed provider re-reads its usage, so the cooldown follows the provider's numbers.
-    const provider = id.slice(0, id.indexOf(":"));
-    const model = id.slice(id.indexOf(":") + 1);
-    if (outcome === "quota") await prefetchUsage(config, { force: [provider] });
-    const quotaPlan = outcome === "quota" ? planQuotaCooldown(config, { provider, model, id, untilMs: reset.untilMs }) : null;
-    if (outcome === "unavailable") {
-      const res = await withHealth((health) => {
-        const at = new Date().toISOString();
-        const why = reason || "T3 refused the dispatch: the provider doesn't advertise this model";
-        const until = new Date(Date.now() + UNAVAILABLE_HOURS * 3_600_000).toISOString();
-        health.cooldowns[id] = { until, minutes: UNAVAILABLE_HOURS * 60, reason: `unavailable: ${why}`, setAt: at };
-        const prev = health.unavailable[id];
-        health.unavailable[id] = { at, reason: why, count: (prev?.count || 0) + 1, firstAt: prev?.firstAt || at };
-        const released = releaseWave(health, { run: runId, stream, slot, model: id });
-        appendHistory(HISTORY_PATH, { at, model: id, outcome, ...(runId ? { run: runId } : {}), ...(stream ? { stream } : {}), ...(slot ? { slot } : {}), reason: why });
-        const payload = {
-          ok: true,
-          model: id,
-          outcome,
-          cooldown: { key: id, until },
-          ...(released ? { waveReleased: released } : {}),
-          next: `Pick again: ${id} is skipped for ${UNAVAILABLE_HOURS} h. If the tier has nothing else, bump it (e.g. balanced -> heavy). Tell the Coordinator to remove ${id} from config (t3-swarm-setup); doctor lists it.`,
-          ...(released?.via === "t3-box-router" ? { release: `box-router done --slot ${released.id} --outcome failed` } : {}),
-          ...(!known ? { warnings: [`${id} is not a configured lead or worker; recorded anyway.`] } : {}),
-        };
-        return { save: true, payload };
-      });
-      if (res.ok) await markWorker(runId, slot, { reportedAt: new Date().toISOString(), outcome });
-      out(res, res.ok ? 0 : 1);
+    const batchItems = parseReportBatch(positional.slice(1), flags);
+    if (batchItems?.error) {
+      out({ ok: false, error: batchItems.error }, 1);
       return;
     }
-    const res = await withHealth(async (health) => {
-      const at = new Date().toISOString();
-      const priorOutcome = health.outcomes[id] ? { ...health.outcomes[id] } : null;
-      health.outcomes[id] = applyOutcome(health.outcomes[id], outcome, at);
-      const released = releaseWave(health, { run: runId, stream, slot, model: id });
-      const payload = { ok: true, model: id, outcome, stats: health.outcomes[id] };
-      const decay = decayFactor(health.outcomes[id]);
-      if (decay.factor < 1) payload.outcomeDecay = decay;
-      if (released) payload.waveReleased = released;
-      if (released?.via === "t3-box-router") payload.next = `Release the router booking too: box-router done --slot ${released.id} --outcome ok|failed|unreachable`;
-      if (!known) payload.warnings = [`${id} is not a configured lead or worker; recorded anyway.`];
-      if (outcome === "quota") {
-        // A probe only sees the limits its CLI lists. A second quota error on this model while the probe still
-        // shows headroom means a limit it doesn't list: keep the reported reset instead of another short one.
-        const prior = priorOutcome;
-        if (quotaPlan.usage?.transient && prior?.lastOutcome === "quota" && prior.lastAt && Date.now() - Date.parse(prior.lastAt) < quotaSkipMs(config)) {
-          quotaPlan.untilMs = reset.untilMs;
-          quotaPlan.usage = { ...quotaPlan.usage, transient: false, note: `${quotaPlan.usage.source} shows quota left, but ${id} hit quota again within ${quotaSkipHours(config)} h, so it is a limit the probe doesn't list: kept the reported reset.` };
-        }
-        payload.quotaRecorded = recordQuota(config, health, id, { untilMs: quotaPlan.untilMs, reason: reason || "quota" });
-        if (quotaPlan.usage) {
-          payload.usage = quotaPlan.usage;
-          for (const sibling of quotaPlan.siblings) recordQuota(config, health, sibling, { untilMs: quotaPlan.untilMs, reason: `${quotaPlan.usage.group} quota exhausted (${quotaPlan.usage.source})` });
-        }
-        const failover = await leadAutoFailover(config, health, { runId, stream, id });
-        if (failover) payload.leadFailover = failover;
+    if (batchItems) {
+      const results = [];
+      let allOk = true;
+      for (const item of batchItems) {
+        const r = await executeSingleReport(config, {
+          model: item.model,
+          outcome: item.outcome,
+          slot: item.slot,
+          runId: item.run || runId,
+          stream: item.stream || stream,
+          resetRaw: item.reset,
+          reason: item.reason,
+          boxSlot: item.boxSlot,
+          boxOutcome: item.boxOutcome,
+          minCooldown: item.minCooldown,
+          noRouterDone: flags["no-router-done"] === true || item.noRouterDone === true,
+          configPath,
+        });
+        results.push(r);
+        if (!r.ok) allOk = false;
       }
-      appendHistory(HISTORY_PATH, { at, model: id, outcome, ...(runId ? { run: runId } : {}), ...(stream ? { stream } : {}), ...(slot ? { slot } : {}), ...(reason ? { reason } : {}), ...(payload.quotaRecorded ? { resetAt: payload.quotaRecorded.resetAt } : {}) });
-      return { save: true, payload: withHookWarnings(payload) };
+      out({ ok: allOk, count: results.length, results }, allOk ? 0 : 1, { compact: flags.compact === true });
+      return;
+    }
+
+    const r = await executeSingleReport(config, {
+      model: typeof flags.model === "string" ? flags.model.trim() : "",
+      outcome: typeof flags.outcome === "string" ? flags.outcome.trim().toLowerCase() : "",
+      slot: typeof flags.slot === "string" ? flags.slot.trim() : null,
+      runId,
+      stream,
+      resetRaw: flags.reset,
+      reason: typeof flags.reason === "string" ? flags.reason : null,
+      boxSlot: typeof flags["box-slot"] === "string" ? flags["box-slot"].trim() : null,
+      boxOutcome: typeof flags["box-outcome"] === "string" ? flags["box-outcome"].trim().toLowerCase() : null,
+      minCooldown: typeof flags["min-cooldown"] === "string" ? flags["min-cooldown"].trim() : null,
+      noRouterDone: flags["no-router-done"] === true,
+      configPath,
     });
-    if (res.ok) await markWorker(runId, slot, { reportedAt: new Date().toISOString(), outcome });
-    out(res, res.ok ? 0 : 1);
+    out(r, r.ok ? 0 : 1, { compact: flags.compact === true });
     return;
   }
 
@@ -3537,7 +3728,7 @@ ${streams.map((st) => `- ${st} | ledger: \`${streamLedgerPath(runId, st)}\` | br
   if (cmd === "pick-worker" || cmd === "pick-workers") {
     const specs = cmd === "pick-worker" ? [positional[1] || "balanced"] : positional.slice(1);
     if (specs.length === 0) {
-      out({ ok: false, error: "Usage: swarm.mjs pick-workers <tier[:depth]> [tier[:depth]...] [--avoid bucket] [--place local|box|<label>] [--read-only] [--force-wave]" }, 1);
+      out({ ok: false, error: "Usage: swarm.mjs pick-workers <tier[:depth]> [tier[:depth]...] [--avoid bucket] [--place local|box|<label>] [--needs tags] [--prefers tags] [--read-only] [--force-wave] [--no-brief] [--compact] [--fallback|--strict]" }, 1);
       return;
     }
     const maxParallel = config.defaults?.maxParallelWorkers ?? 4;
@@ -3545,65 +3736,138 @@ ${streams.map((st) => `- ${st} | ledger: \`${streamLedgerPath(runId, st)}\` | br
       out({ ok: false, error: `Requested ${specs.length} parallel workers, exceeding maxParallelWorkers (${maxParallel}). Split into smaller waves or pass --force-wave.` }, 1);
       return;
     }
-    await prefetchUsage(config);
+    await prefetchUsage(config, { configPath });
+    const compact = flags.compact === true;
+    const omitBrief = compact || flags["no-brief"] === true;
     const res = await withHealth(async (health) => {
       const wave = await pickWave(config, health, specs, {
         avoidSet: parseCsvSet(flags.avoid),
         excludeSet: parseCsvSet(flags.exclude),
         place: typeof flags.place === "string" ? flags.place : null,
+        needs: typeof flags.needs === "string" ? flags.needs : null,
+        prefers: typeof flags.prefers === "string" ? flags.prefers : null,
         readOnly: flags["read-only"] === true,
         forceWave: flags["force-wave"] === true,
+        strict: flags.strict === true,
+        fallback: flags.fallback === true,
       });
       if (!wave.ok) return { save: false, payload: withHookWarnings({ ...wave, configSource }) };
-      const brief = { workerBriefPath: path.join(REFERENCES_DIR, "worker-brief.md"), workerBrief: readWorkerBrief() };
+      const workerBriefPath = path.join(REFERENCES_DIR, "worker-brief.md");
+      const brief = omitBrief ? { workerBriefPath } : { workerBriefPath, workerBrief: readWorkerBrief() };
       const { picks, ...waveInfo } = wave;
       if (cmd === "pick-worker") {
         const { ok: _ok, ...waveRest } = waveInfo;
-        return { save: true, payload: withHookWarnings({ ...picks[0], ...waveRest, ...singleBucketInfo(picks[0].eligibleBuckets || [], picks[0].tier), configSource, ...brief }) };
+        const p0 = compact ? compactPick(picks[0]) : picks[0];
+        return { save: true, payload: withHookWarnings({ ...p0, ...waveRest, ...singleBucketInfo(picks[0].eligibleBuckets || [], picks[0].tier), ...(compact ? {} : { configSource }), ...brief }) };
       }
-      return { save: true, payload: withHookWarnings({ ...waveInfo, count: picks.length, configSource, picks, ...brief }) };
+      const outPicks = compact ? picks.map(compactPick) : picks;
+      const topUsageBlocked = compact ? dedupeUsageBlocked(picks) : null;
+      return {
+        save: true,
+        payload: withHookWarnings({
+          ...waveInfo,
+          count: picks.length,
+          ...(compact ? {} : { configSource }),
+          ...(topUsageBlocked?.length ? { usageBlocked: topUsageBlocked } : {}),
+          picks: outPicks,
+          ...brief,
+        }),
+      };
     });
-    if (res.ok && res.run) Object.assign(res, recordPicks(res.run, cmd === "pick-worker" ? [res] : res.picks));
-    out(res, res.ok ? 0 : 1);
+    if (res.ok && res.run) {
+      const rec = recordPicks(res.run, cmd === "pick-worker" ? [res] : res.picks);
+      if (compact && rec.afterDispatch) {
+        const { afterDispatch: _drop, ...recRest } = rec;
+        Object.assign(res, recRest);
+      } else {
+        Object.assign(res, rec);
+      }
+    }
+    out(res, res.ok ? 0 : 1, { compact });
     return;
   }
 
-  // After delegate_task returns: record the worker's thread (and branch), so the watchdog can find it.
+  // After delegate_task returns: record one worker (--slot ... --thread ...) or a whole wave
+  // (`dispatched [--run <runId>] <slot>=<thread>[@<branch>] ...`) so the watchdog can find them.
   if (cmd === "dispatched") {
-    const slot = typeof flags.slot === "string" ? flags.slot.trim() : "";
-    const thread = typeof flags.thread === "string" ? flags.thread.trim() : "";
-    if (!slot || !thread) {
-      out({ ok: false, error: "Usage: swarm.mjs dispatched --slot <waveSlot> --thread <childThreadId> [--branch <branch>] [--worktree <path>] [--task <taskId>] [--run <runId>]" }, 1);
-      return;
+    const pairs = positional.slice(1);
+    const items = [];
+    if (pairs.length > 0) {
+      for (const raw of pairs) {
+        const eq = raw.indexOf("=");
+        if (eq <= 0 || eq === raw.length - 1) {
+          out({ ok: false, error: `Invalid dispatched entry "${raw}". Use <slot>=<thread> or <slot>=<thread>@<branch>.` }, 1);
+          return;
+        }
+        const slot = raw.slice(0, eq).trim();
+        const rhs = raw.slice(eq + 1).trim();
+        const atIdx = rhs.lastIndexOf("@");
+        const hasBranch = atIdx > 0 && !rhs.slice(atIdx + 1).includes(":");
+        items.push({
+          slot,
+          thread: hasBranch ? rhs.slice(0, atIdx) : rhs,
+          branch: hasBranch ? rhs.slice(atIdx + 1) : "",
+        });
+      }
+    } else {
+      const slot = typeof flags.slot === "string" ? flags.slot.trim() : "";
+      const thread = typeof flags.thread === "string" ? flags.thread.trim() : "";
+      if (!slot || !thread) {
+        out({ ok: false, error: "Usage: swarm.mjs dispatched --slot <waveSlot> --thread <childThreadId> [--branch <branch>] [--worktree <path>] [--task <taskId>] [--run <runId>]  OR  dispatched [--run <runId>] <slot>=<thread>[@<branch>] ..." }, 1);
+        return;
+      }
+      items.push({
+        slot,
+        thread,
+        branch: typeof flags.branch === "string" ? flags.branch.trim() : "",
+        worktree: typeof flags.worktree === "string" ? flags.worktree.trim() : "",
+        taskId: typeof flags.task === "string" ? flags.task.trim() : "",
+      });
     }
-    const runId = currentRun() || findRunForSlot(RUNS_DIR, slot);
+    const runId = currentRun() || findRunForSlot(RUNS_DIR, items[0].slot);
     if (!runId || !fs.existsSync(runLedgerPath(runId))) {
-      out({ ok: false, error: `No run found for slot ${slot}: pass --run <runId>.` }, 1);
+      out({ ok: false, error: `No run found for slot ${items[0].slot}: pass --run <runId>.` }, 1);
       return;
     }
     const health = loadHealthLocked();
-    const wave = health.ok ? Object.entries(health.health.activeWaves).flatMap(([k, list]) => (k === runId || k.startsWith(`${runId}#`) ? list : [])).find((w) => w.id === slot) : null;
+    const waveEntries = health.ok ? Object.entries(health.health.activeWaves).flatMap(([k, list]) => (k === runId || k.startsWith(`${runId}#`) ? list : [])) : [];
     const rec = updateWorkerRecords(RUNS_DIR, runId, (r) => {
-      let w = r.workers.find((x) => x.slot === slot);
-      if (!w) {
-        w = { slot, ...(wave ? { model: wave.model, tier: wave.tier, environment: wave.environment, remote: wave.remote, ...(wave.via ? { via: wave.via } : {}), pickedAt: wave.at } : { pickedAt: new Date().toISOString() }) };
-        if (w.remote && w.via === "t3-box-router") w.branch = routerWorkerBranch(runId, slot);
-        r.workers.push(w);
+      const updated = [];
+      for (const it of items) {
+        const wave = waveEntries.find((w) => w.id === it.slot);
+        let w = r.workers.find((x) => x.slot === it.slot);
+        if (!w) {
+          w = { slot: it.slot, ...(wave ? { model: wave.model, tier: wave.tier, environment: wave.environment, remote: wave.remote, ...(wave.via ? { via: wave.via } : {}), pickedAt: wave.at } : { pickedAt: new Date().toISOString() }) };
+          if (w.remote && w.via === "t3-box-router") w.branch = routerWorkerBranch(runId, it.slot);
+          r.workers.push(w);
+        }
+        w.thread = it.thread;
+        w.dispatchedAt = new Date().toISOString();
+        if (it.branch) w.branch = it.branch;
+        if (it.worktree) w.worktree = path.resolve(it.worktree);
+        if (it.taskId) w.taskId = it.taskId;
+        updated.push({ ...w });
       }
-      w.thread = thread;
-      w.dispatchedAt = new Date().toISOString();
-      if (typeof flags.branch === "string" && flags.branch.trim()) w.branch = flags.branch.trim();
-      if (typeof flags.worktree === "string" && flags.worktree.trim()) w.worktree = path.resolve(flags.worktree.trim());
-      if (typeof flags.task === "string" && flags.task.trim()) w.taskId = flags.task.trim();
-      return { worker: { ...w }, leadWatchdog: r.leadWatchdog };
+      return { workers: updated, leadWatchdog: r.leadWatchdog };
     });
+    if (items.length === 1) {
+      const worker = rec.workers[0];
+      out({
+        ok: true,
+        run: runId,
+        worker,
+        ...(worker.branch ? {} : { hint: "No branch recorded: pass --branch (or --worktree) once you know it, so the watchdog can see the worker's commits." }),
+        ...watchdogNudge(runId, rec.leadWatchdog),
+      }, 0, { compact: flags.compact === true });
+      return;
+    }
     out({
       ok: true,
       run: runId,
-      worker: rec.worker,
-      ...(rec.worker.branch ? {} : { hint: "No branch recorded: pass --branch (or --worktree) once you know it, so the watchdog can see the worker's commits." }),
+      count: rec.workers.length,
+      workers: rec.workers,
       ...watchdogNudge(runId, rec.leadWatchdog),
-    });
+    }, 0, { compact: flags.compact === true });
     return;
   }
 
@@ -3877,6 +4141,234 @@ function watchRun(config, runId) {
     thresholds: { stallMinutes: cfg.stallMinutes, landStallMinutes: cfg.landStallMinutes },
     ...(warnings.length ? { warnings } : {}),
   };
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Compact picks, auto-rendered Lead briefs, and unified batch/auto-router reporting
+// ---------------------------------------------------------------------------------------------------
+
+function compactPick(pick) {
+  const { candidates: _c, eligibleBuckets: _e, usageBlocked: _u, depthDropped, ...rest } = pick;
+  return {
+    ...rest,
+    ...(depthDropped ? { depthDropped } : {}),
+  };
+}
+
+function dedupeUsageBlocked(picks) {
+  const seen = new Map();
+  for (const p of picks) {
+    for (const b of p.usageBlocked || []) {
+      const k = `${b.provider || ""}:${b.model || ""}`;
+      if (!seen.has(k)) seen.set(k, b);
+    }
+  }
+  return [...seen.values()];
+}
+
+function renderLeadBriefFile({ runId, stream, config, configPath, leadBucket }) {
+  const tmplPath = path.join(REFERENCES_DIR, "lead-brief.md");
+  let tmpl;
+  try { tmpl = fs.readFileSync(tmplPath, "utf8"); } catch { return null; }
+  const statePath = stream === "integrate" ? runLedgerPath(runId) : scopeLedger(runId, stream);
+  const workerBriefPath = path.join(REFERENCES_DIR, "worker-brief.md");
+  const maxLoops = config?.defaults?.maxWorkerLoops ?? 2;
+  const maxParallel = waveCap(config, runId, stream);
+  const worktreeParallel = config?.defaults?.worktreeForParallelEdits !== false;
+  const streamLabel = stream && stream !== "integrate" ? stream : "the whole run";
+  const vars = {
+    STATE_PATH: statePath,
+    SCRIPT_PATH: SCRIPT_PATH,
+    CONFIG_PATH: configPath,
+    WORKER_BRIEF_PATH: workerBriefPath,
+    LEAD_BUCKET: leadBucket,
+    WORKTREE_PARALLEL: String(worktreeParallel),
+    MAX_LOOPS: String(maxLoops),
+    MAX_PARALLEL: String(maxParallel),
+    STREAM: streamLabel,
+  };
+  const text = tmpl.replace(/\{\{([A-Z0-9_]+)\}\}/g, (m, key) => (Object.prototype.hasOwnProperty.call(vars, key) ? vars[key] : m));
+  const outPath = path.join(RUNS_DIR, stream && stream !== "integrate" ? `${runId}.${stream}.lead-brief.md` : `${runId}.lead-brief.md`);
+  try {
+    ensureDir(RUNS_DIR);
+    fs.writeFileSync(outPath, text, "utf8");
+    return { path: outPath, text };
+  } catch {
+    return { path: null, text };
+  }
+}
+
+function parseReportBatch(positionals, flags) {
+  if (flags.batch !== undefined) {
+    if (flags.batch === true) return { error: "--batch expects a JSON array string, file path, or '-' for stdin." };
+    let raw = String(flags.batch);
+    if (raw === "-") raw = fs.readFileSync(0, "utf8");
+    else if (fs.existsSync(raw)) raw = fs.readFileSync(raw, "utf8");
+    try {
+      const arr = JSON.parse(raw);
+      if (!Array.isArray(arr) || !arr.length) return { error: "--batch must be a non-empty JSON array of report objects." };
+      return arr.map((it) => ({
+        slot: typeof it?.slot === "string" ? it.slot.trim() : null,
+        model: typeof it?.model === "string" ? it.model.trim() : "",
+        outcome: typeof it?.outcome === "string" ? it.outcome.trim().toLowerCase() : "",
+        run: typeof it?.run === "string" ? it.run.trim() : null,
+        stream: typeof it?.stream === "string" ? it.stream.trim() : null,
+        reset: it?.reset,
+        reason: typeof it?.reason === "string" ? it.reason : null,
+        boxSlot: typeof it?.boxSlot === "string" ? it.boxSlot.trim() : null,
+        boxOutcome: typeof it?.boxOutcome === "string" ? it.boxOutcome.trim().toLowerCase() : null,
+        minCooldown: typeof it?.minCooldown === "string" ? it.minCooldown.trim() : null,
+        noRouterDone: it?.noRouterDone === true,
+      }));
+    } catch (err) {
+      return { error: `Invalid --batch JSON: ${err instanceof Error ? err.message : String(err)}` };
+    }
+  }
+  if (!positionals.length) return null;
+  const items = [];
+  for (const tok of positionals) {
+    const eq = tok.indexOf("=");
+    if (eq <= 0 || eq === tok.length - 1) {
+      return { error: `Invalid report entry "${tok}". Use <slot>=<done|blocked|quota|unavailable>[@<provider:model>].` };
+    }
+    const slot = tok.slice(0, eq).trim();
+    const rhs = tok.slice(eq + 1).trim();
+    const at = rhs.indexOf("@");
+    const outcome = (at > 0 ? rhs.slice(0, at) : rhs).trim().toLowerCase();
+    const model = at > 0 ? rhs.slice(at + 1).trim() : "";
+    items.push({ slot, outcome, model });
+  }
+  return items;
+}
+
+function resolveModelForSlot(runId, slot) {
+  if (!slot) return null;
+  const loaded = loadHealthLocked();
+  if (loaded.ok) {
+    for (const list of Object.values(loaded.health.activeWaves || {})) {
+      const hit = (list || []).find((w) => w.id === slot);
+      if (hit?.model) return hit.model;
+    }
+  }
+  const rId = runId || findRunForSlot(RUNS_DIR, slot);
+  if (rId) {
+    const rec = readWorkerRecords(RUNS_DIR, rId);
+    const hit = (rec.workers || []).find((w) => w.slot === slot);
+    if (hit?.model) return hit.model;
+  }
+  return null;
+}
+
+function releaseRouterForReport(released, { outcome, boxSlot, boxOutcome, minCooldown, noRouterDone }) {
+  const slotId = boxSlot || (released?.via === "t3-box-router" ? released.id : null);
+  if (!slotId) return {};
+  const mappedOutcome = boxOutcome || (outcome === "done" ? "ok" : "failed");
+  if (noRouterDone) {
+    return { next: `Release the router booking too: box-router done --slot ${slotId} --outcome ok|failed|unreachable` };
+  }
+  const script = routerScript(router(), SKILL_DIR);
+  if (!script) {
+    return { next: `Release the router booking too: box-router done --slot ${slotId} --outcome ${mappedOutcome}` };
+  }
+  const done = routerDone(script, slotId, { outcome: mappedOutcome, minCooldown });
+  if (done?.ok === true) {
+    return {
+      routerReleased: {
+        slot: slotId,
+        outcome: mappedOutcome,
+        released: done.released === true,
+        ...(done.cooldownUntil ? { cooldownUntil: done.cooldownUntil } : {}),
+      },
+    };
+  }
+  return {
+    routerReleaseError: done?.error || "box-router done failed",
+    next: `Release the router booking too: box-router done --slot ${slotId} --outcome ${mappedOutcome}`,
+  };
+}
+
+async function executeSingleReport(config, { model: rawModel, outcome: rawOutcome, slot, runId, stream, resetRaw, reason, boxSlot, boxOutcome, minCooldown, noRouterDone, configPath }) {
+  let id = rawModel || (slot ? resolveModelForSlot(runId, slot) || "" : "");
+  let outcome = rawOutcome || "";
+  if (!id.includes(":") || !(OUTCOMES.includes(outcome) || outcome === "unavailable")) {
+    return { ok: false, error: `Usage: swarm.mjs report --model <provider:model> --outcome ${OUTCOMES.join("|")}|unavailable [--run <runId>] [--stream <name>] [--slot <waveSlot>] [--reset <duration|ISO>] [--reason "..."]  OR  report <slot>=<outcome> ...` };
+  }
+  // A dispatch T3 refused because the provider doesn't offer the model is not a work outcome: say so once and
+  // keep that model out of picks, instead of decaying its weight one "blocked" at a time.
+  if (outcome === "blocked" && typeof reason === "string" && NOT_ADVERTISED_RE.test(reason)) outcome = "unavailable";
+  const reset = parseReset(resetRaw);
+  if (reset.error) return { ok: false, error: reset.error };
+  const known = configuredEntries(config).some(({ entry }) => entryId(entry) === id);
+  const provider = id.slice(0, id.indexOf(":"));
+  const model = id.slice(id.indexOf(":") + 1);
+  if (outcome === "quota") await prefetchUsage(config, { force: [provider], configPath });
+  const quotaPlan = outcome === "quota" ? planQuotaCooldown(config, { provider, model, id, untilMs: reset.untilMs }) : null;
+
+  if (outcome === "unavailable") {
+    const res = await withHealth((health) => {
+      const at = new Date().toISOString();
+      const why = reason || "T3 refused the dispatch: the provider doesn't advertise this model";
+      const until = new Date(Date.now() + UNAVAILABLE_HOURS * 3_600_000).toISOString();
+      health.cooldowns[id] = { until, minutes: UNAVAILABLE_HOURS * 60, reason: `unavailable: ${why}`, setAt: at };
+      const prev = health.unavailable[id];
+      health.unavailable[id] = { at, reason: why, count: (prev?.count || 0) + 1, firstAt: prev?.firstAt || at };
+      const released = releaseWave(health, { run: runId, stream, slot, model: id });
+      appendHistory(HISTORY_PATH, { at, model: id, outcome, ...(runId ? { run: runId } : {}), ...(stream ? { stream } : {}), ...(slot ? { slot } : {}), reason: why });
+      const payload = {
+        ok: true,
+        model: id,
+        outcome,
+        cooldown: { key: id, until },
+        ...(released ? { waveReleased: released } : {}),
+        next: `Pick again: ${id} is skipped for ${UNAVAILABLE_HOURS} h. If the tier has nothing else, bump it (e.g. balanced -> heavy). Tell the Coordinator to remove ${id} from config (t3-swarm-setup); doctor lists it.`,
+        ...(!known ? { warnings: [`${id} is not a configured lead or worker; recorded anyway.`] } : {}),
+      };
+      return { save: true, payload };
+    });
+    if (res.ok) {
+      await markWorker(runId, slot, { reportedAt: new Date().toISOString(), outcome });
+      const rInfo = releaseRouterForReport(res.waveReleased, { outcome, boxSlot, boxOutcome, minCooldown, noRouterDone });
+      if (rInfo.routerReleased) res.routerReleased = rInfo.routerReleased;
+      else if (res.waveReleased?.via === "t3-box-router") res.release = `box-router done --slot ${res.waveReleased.id} --outcome failed`;
+    }
+    return res;
+  }
+
+  const res = await withHealth(async (health) => {
+    const at = new Date().toISOString();
+    const priorOutcome = health.outcomes[id] ? { ...health.outcomes[id] } : null;
+    health.outcomes[id] = applyOutcome(health.outcomes[id], outcome, at);
+    const released = releaseWave(health, { run: runId, stream, slot, model: id });
+    const payload = { ok: true, model: id, outcome, stats: health.outcomes[id] };
+    const decay = decayFactor(health.outcomes[id]);
+    if (decay.factor < 1) payload.outcomeDecay = decay;
+    if (released) payload.waveReleased = released;
+    if (!known) payload.warnings = [`${id} is not a configured lead or worker; recorded anyway.`];
+    if (outcome === "quota") {
+      // A probe only sees the limits its CLI lists. A second quota error on this model while the probe still
+      // shows headroom means a limit it doesn't list: keep the reported reset instead of another short one.
+      const prior = priorOutcome;
+      if (quotaPlan.usage?.transient && prior?.lastOutcome === "quota" && prior.lastAt && Date.now() - Date.parse(prior.lastAt) < quotaSkipMs(config)) {
+        quotaPlan.untilMs = reset.untilMs;
+        quotaPlan.usage = { ...quotaPlan.usage, transient: false, note: `${quotaPlan.usage.source} shows quota left, but ${id} hit quota again within ${quotaSkipHours(config)} h, so it is a limit the probe doesn't list: kept the reported reset.` };
+      }
+      payload.quotaRecorded = recordQuota(config, health, id, { untilMs: quotaPlan.untilMs, reason: reason || "quota" });
+      if (quotaPlan.usage) {
+        payload.usage = quotaPlan.usage;
+        for (const sibling of quotaPlan.siblings) recordQuota(config, health, sibling, { untilMs: quotaPlan.untilMs, reason: `${quotaPlan.usage.group} quota exhausted (${quotaPlan.usage.source})` });
+      }
+      const failover = await leadAutoFailover(config, health, { runId, stream, id });
+      if (failover) payload.leadFailover = failover;
+    }
+    appendHistory(HISTORY_PATH, { at, model: id, outcome, ...(runId ? { run: runId } : {}), ...(stream ? { stream } : {}), ...(slot ? { slot } : {}), ...(reason ? { reason } : {}), ...(payload.quotaRecorded ? { resetAt: payload.quotaRecorded.resetAt } : {}) });
+    return { save: true, payload: withHookWarnings(payload) };
+  });
+  if (res.ok) {
+    await markWorker(runId, slot, { reportedAt: new Date().toISOString(), outcome });
+    const rInfo = releaseRouterForReport(res.waveReleased, { outcome, boxSlot, boxOutcome, minCooldown, noRouterDone });
+    Object.assign(res, rInfo);
+  }
+  return res;
 }
 
 main().catch((err) => {

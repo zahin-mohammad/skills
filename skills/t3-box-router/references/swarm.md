@@ -14,7 +14,9 @@ box-router swarm-setup --run "$run_id" --count 1 --needs linux --swarm-config "$
 ```
 
 `swarm-setup` acquires the boxes, builds the registration in memory, runs `swarm boxes register` itself and renders
-the policy line, in one call. It always prints one JSON object:
+the policy line, in one call. When T3's CLI (`~/.t3/bin/t3`, `T3CODE_CLI_PATH`, or `PATH`) or ACP MCP bridge is
+available, it auto-refreshes links, capabilities, and project lists on its own—so even a cold cache usually lands
+straight on `status: "ready"`. It always prints one JSON object:
 
 - **`status: "needs_observation"`** (`ok: true`, exit 0): the cache is cold. That is expected. For each listed
   `environmentId`, call `orchestrator_capabilities` and `t3_project_list` (follow `nextCursor`), plus
@@ -99,10 +101,10 @@ Only when `swarmSync.ok` is false, do that step by hand: `swarm cooldown env:<la
 ## Cleanup
 
 ```sh
-swarm finish "$run_id"           # also with --force
-box-router release --run "$run_id"
+swarm finish "$run_id"           # also with --force; auto-releases t3-box-router leases & leftover slots (opt out: --keep-boxes)
 ```
 
+For manual cleanup (or if `finish` was run with `--keep-boxes` / without box-router accessible), run `box-router release --run "$run_id" [--release-slots]`.
 Keep `run_id` from `init`: after `finish` the branch no longer resolves to a run. `release` is idempotent and
 applies even when swarm never got a snapshot. Always-on boxes come back in `kept`. An on-demand or ephemeral box that
 this run started is stopped by its `tearDown` hook only when no other run or slot holds it; anything skipped is listed in

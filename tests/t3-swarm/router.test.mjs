@@ -82,10 +82,21 @@ test('with a router lease, unpinned picks are booked through box-router place', 
   assert.equal(local.placedBy, undefined);
   assert.equal(routerSlots(f).length, 1);
 
-  // report frees the wave entry by the router slot id
+  // report frees the wave entry AND auto-releases the box-router booking by the router slot id
   const rep = f.swOk('report', '--run', run, '--slot', pick.waveSlot, '--model', `${pick.provider}:${pick.model}`, '--outcome', 'done');
   assert.equal(rep.waveReleased.environment, 'home-box');
-  assert.match(rep.next, new RegExp(`box-router done --slot ${pick.waveSlot}`));
+  assert.equal(rep.routerReleased.slot, pick.waveSlot);
+  assert.equal(rep.routerReleased.outcome, 'ok');
+  assert.equal(rep.routerReleased.released, true);
+  assert.equal(routerSlots(f).length, 0, 'router slot was auto-released by swarm report');
+
+  // --no-router-done keeps the manual box-router done hint instead
+  const pick2 = f.swOk('pick-worker', 'balanced', '--run', run, '--exclude', NOT_ON_BOX);
+  assert.equal(routerSlots(f).length, 1);
+  const rep2 = f.swOk('report', '--run', run, '--slot', pick2.waveSlot, '--outcome', 'done', '--no-router-done');
+  assert.equal(rep2.routerReleased, undefined);
+  assert.match(rep2.next, new RegExp(`box-router done --slot ${pick2.waveSlot}`));
+  assert.equal(routerSlots(f).length, 1);
 });
 
 test('a wave the router can\'t fully place books nothing (earlier slots are rolled back)', (t) => {
@@ -131,4 +142,37 @@ test('needsObservation from box-router is surfaced instead of falling back to th
   assert.ok(r.json.needsObservation.calls.some((c) => c.tool === 't3_environment_links'));
   assert.equal(r.json.placement, undefined);
   assert.equal(routerSlots(f).length, 0);
+});
+
+test('pick-workers forwards --needs/--prefers, batch report auto-releases slots, and finish auto-releases the lease', (t) => {
+  const f = fixture(t);
+  setupRouter(f);
+  const run = initRun(f);
+  assert.equal(f.box('acquire', '--run', run, '--count', '1', '--needs', 'linux').json.ok, true);
+
+  // --needs macos forces local even when home-box is higher priority; --needs linux lands on home-box
+  const localPick = f.swOk('pick-worker', 'balanced', '--run', run, '--needs', 'macos', '--exclude', NOT_ON_BOX);
+  assert.equal(localPick.placement.environment, 'local');
+  const boxWave = f.swOk('pick-workers', 'balanced', 'fast', '--run', run, '--needs', 'linux', '--compact', '--exclude', NOT_ON_BOX);
+  assert.equal(boxWave.picks.length, 2);
+  assert.equal(boxWave.workerBrief, undefined, '--compact omits workerBrief');
+  assert.equal(boxWave.picks[0].candidates, undefined, '--compact strips candidates');
+  assert.ok(boxWave.picks.every((p) => p.placement.environment === 'home-box'));
+  assert.equal(routerSlots(f).length, 3);
+
+  // Batch report resolves models from the wave AND auto-releases router bookings
+  const [p1, p2] = boxWave.picks;
+  const batchRep = f.swOk('report', '--run', run, `${p1.waveSlot}=done`, `${p2.waveSlot}=blocked`);
+  assert.equal(batchRep.count, 2);
+  assert.equal(batchRep.results[0].routerReleased.outcome, 'ok');
+  assert.equal(batchRep.results[1].routerReleased.outcome, 'failed');
+  assert.equal(routerSlots(f).length, 1, 'both box slots released; only the local slot remains');
+
+  // finish auto-releases the run's router lease AND leftover slots
+  const fin = f.swOk('finish', run, '--force');
+  assert.equal(fin.routerRelease.ok, true);
+  assert.deepEqual(fin.routerRelease.releasedSlots, [localPick.waveSlot]);
+  assert.equal(routerSlots(f).length, 0);
+  const st = f.box('status').json;
+  assert.equal(st.leases.length, 0);
 });

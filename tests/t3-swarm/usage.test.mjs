@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { fixture, fullUsage, swarmScript, codexLimits, claudeUsageText, claudeResetPhrase } from './helpers.mjs';
-import { parseAgyUsage, parseCodexRateLimits, parseClaudeUsage, parseClaudeReset, exhaustion, normalizeModel } from '../../skills/t3-swarm/scripts/swarm-usage.mjs';
+import { parseAgyUsage, parseCodexRateLimits, parseClaudeUsage, parseClaudeReset, exhaustion, normalizeModel, readUsage } from '../../skills/t3-swarm/scripts/swarm-usage.mjs';
 
 const geminiModels = ['gemini-4-neon', 'gemini-4-argon', 'gemini-3.8-flash'];
 
@@ -206,4 +206,61 @@ test('codex "ordinary usage not allowed" counts as an exhausted account limit', 
   const ex = exhaustion(snap, 'gpt-6.2-sol', 0.02);
   assert.equal(ex.exhausted[0].window, 'account');
   assert.equal(ex.resetAt, new Date(1900000000 * 1000).toISOString());
+});
+
+test('antigravity probe strips ACP harness file-token env overrides while preserving standalone GEMINI_HOME', (t) => {
+  const f = fixture(t);
+  const envLog = `${f.dir}/agy-env.log`;
+  fs.writeFileSync(
+    f.env.T3_SWARM_AGY,
+    `#!/bin/sh\nprintf '%s|%s|%s\\n' "$AGY_CLI_FORCE_FILE_TOKEN_STORAGE" "$AGY_ACP_FORCE_FILE_TOKEN_STORAGE" "$GEMINI_HOME" >> '${envLog}'\ncat '${f.dir}/agy-usage.json'\n`,
+    { mode: 0o755 }
+  );
+
+  // Inside an Antigravity ACP harness: all three overrides are stripped.
+  const harnessed = f.call(swarmScript, ['doctor', '--config', f.configPath], '', {
+    AGY_CLI_FORCE_FILE_TOKEN_STORAGE: '1',
+    AGY_ACP_FORCE_FILE_STORAGE: '1',
+    GEMINI_HOME: '/tmp/isolated-acp-userdata',
+  });
+  assert.equal(harnessed.json.usage.antigravity.ok, true);
+
+  // Outside ACP (no file-token flags): an explicit GEMINI_HOME is preserved.
+  fs.rmSync(`${f.swarmHome}/usage.json`, { force: true });
+  const standalone = f.call(swarmScript, ['doctor', '--config', f.configPath], '', {
+    AGY_CLI_FORCE_FILE_TOKEN_STORAGE: '',
+    AGY_ACP_FORCE_FILE_STORAGE: '',
+    GEMINI_HOME: '/tmp/custom-gemini-home',
+  });
+  assert.equal(standalone.json.usage.antigravity.ok, true);
+
+  const lines = fs.readFileSync(envLog, 'utf8').trim().split('\n');
+  assert.deepEqual(lines, ['||', '||/tmp/custom-gemini-home']);
+});
+
+test('readUsage SWR serves stale cached ok snapshots immediately and signals background refresh', async (t) => {
+  const f = fixture(t);
+  const cacheFile = `${f.swarmHome}/usage.json`;
+  const tenMinAgo = new Date(Date.now() - 10 * 60_000).toISOString();
+  const futureReset = new Date(Date.now() + 3_600_000).toISOString();
+  fs.writeFileSync(cacheFile, JSON.stringify({
+    antigravity: {
+      ok: true,
+      source: 'agy /usage',
+      at: tenMinAgo,
+      groups: [{ name: 'Gemini Models', models: ['Gemini 4 Neon'], match: { names: ['gemini4neon'] }, windows: [{ window: 'weekly', remaining: 0.8, resetAt: futureReset }] }],
+    },
+  }));
+  const stale = [];
+  const snaps = await readUsage(['antigravity'], {
+    cacheFile,
+    ttlMs: 5 * 60_000,
+    staleTtlMs: 30 * 60_000,
+    onStale: (ps) => stale.push(...ps),
+  });
+  assert.equal(snaps.antigravity.ok, true);
+  assert.equal(snaps.antigravity.cached, true);
+  assert.equal(snaps.antigravity.stale, true);
+  assert.deepEqual(stale, ['antigravity']);
+  assert.equal(f.agyCalls(), 0, 'did not block on live probe while inside staleTtlMs');
 });

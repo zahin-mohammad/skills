@@ -161,3 +161,26 @@ test('checkQuota hook failures fail open but are reported, never silent', (t) =>
   assert.ok(!ok.candidates.some((c) => c.model === 'claude-sonnet-5-5'));
   assert.equal(f.swOk('doctor').hooksLoaded, true);
 });
+
+test('pick-lead --run auto-renders the substituted Lead brief and companion .md files never confuse runStreams', (t) => {
+  const f = fixture(t);
+  const run = initRun(f);
+  fs.writeFileSync(path.join(f.runsDir, `${run}.spec.md`), '# Spec\nDetails\n');
+  const lead = f.swOk('pick-lead', '--run', run);
+  assert.ok(lead.renderedLeadBriefPath);
+  assert.ok(fs.existsSync(lead.renderedLeadBriefPath));
+  const text = fs.readFileSync(lead.renderedLeadBriefPath, 'utf8');
+  assert.ok(text.startsWith('[SWARM ROLE: LEAD]'));
+  assert.ok(!/\{\{[A-Z0-9_]+\}\}/.test(text), 'every placeholder is substituted');
+  assert.ok(text.includes(run));
+  assert.ok(text.includes(lead.bucket));
+
+  // Sticky re-pick succeeds (not blocked by stream_required!)
+  const again = f.swOk('pick-lead', '--run', run);
+  assert.equal(again.sticky, true);
+
+  // render-brief works standalone too
+  const rb = f.swOk('render-brief', '--run', run);
+  assert.equal(rb.renderedLeadBriefPath, lead.renderedLeadBriefPath);
+  assert.equal(rb.leadBucket, lead.bucket);
+});

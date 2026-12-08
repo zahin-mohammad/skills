@@ -22,6 +22,10 @@ function fixture(t) {
   for (const p of [repo, boxes, swarmHome, bin]) fs.mkdirSync(p);
   fs.writeFileSync(path.join(bin, 't3'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
   const env = { ...process.env, HOME: dir, T3_BOXES_HOME: boxes, T3_SWARM_HOME: swarmHome, T3_SWARM_USAGE_PROBES: "off", PATH: `${bin}${path.delimiter}${process.env.PATH}` };
+  delete env.T3CODE_CLI_PATH;
+  delete env.T3_ACP_MCP_NODE;
+  delete env.T3_ACP_MCP_ENTRYPOINT;
+  delete env.T3_ACP_MCP_CALL;
   const git = (...args) => assert.equal(spawnSync('git', args, { cwd: repo, env, encoding: 'utf8' }).status, 0);
   git('init', '-q');
   git('config', 'user.name', 'Test');
@@ -193,4 +197,44 @@ test('done appends one private history line per released slot', (t) => {
   assert.ok(Date.parse(lines[0].placedAt) >= before - 1000);
   assert.equal(lines[0].durationMs, Date.parse(lines[0].doneAt) - Date.parse(lines[0].placedAt));
   assert.deepEqual([lines[1].label, lines[1].environmentId, lines[1].outcome], ['local', null, 'failed']);
+});
+
+test('status aliases list, observe accepts result/single object, and release --release-slots frees run slots', (t) => {
+  const f = fixture(t);
+  // Bare single record with `result` instead of `pages`
+  const obs1 = f.box('observe');
+  assert.equal(obs1.status, 1);
+  const single = JSON.stringify({
+    tool: 't3_environment_links',
+    args: {},
+    result: { links: [{ environmentId: 'env-home', label: 'home-box', status: 'reachable', access: 'full-access', expiresAt: '2099-01-01T00:00:00Z' }] },
+  });
+  const obsOk = spawnSync(process.execPath, [router, 'observe'], {
+    cwd: path.join(f.dir, 'repo'),
+    env: { ...process.env, HOME: f.dir, T3_BOXES_HOME: f.boxes, T3_SWARM_HOME: f.swarmHome, T3_BOXES_ACP_OBSERVE: 'off', PATH: `${path.join(f.dir, 'bin')}${path.delimiter}${process.env.PATH}` },
+    input: single,
+    encoding: 'utf8',
+  });
+  assert.equal(obsOk.status, 0, obsOk.stdout);
+  assert.equal(JSON.parse(obsOk.stdout).ok, true);
+
+  // status matches list
+  const st = f.box('status').json;
+  const ls = f.box('list').json;
+  assert.equal(st.ok, true);
+  assert.deepEqual(st.machines.map((m) => m.label), ls.machines.map((m) => m.label));
+
+  // release --release-slots drops only that run's active slots
+  assert.equal(f.observe().json.ok, true);
+  const r1 = '2026-12-08T12-00-00-one-1111';
+  const r2 = '2026-12-08T12-00-00-two-2222';
+  assert.equal(f.box('acquire', '--run', r1, '--count', '1', '--needs', 'linux').json.ok, true);
+  assert.equal(f.box('acquire', '--run', r2, '--count', '1', '--needs', 'linux').json.ok, true);
+  const s1 = f.box('place', '--run', r1, '--place', 'home-box').json.placement.slot.id;
+  const s2 = f.box('place', '--run', r2, '--place', 'home-box').json.placement.slot.id;
+  const rel = f.box('release', '--run', r1, '--release-slots').json;
+  assert.equal(rel.ok, true);
+  assert.deepEqual(rel.releasedSlots, [s1]);
+  const remainingSlots = f.box('status').json.slots.map((s) => s.id);
+  assert.deepEqual(remainingSlots, [s2]);
 });

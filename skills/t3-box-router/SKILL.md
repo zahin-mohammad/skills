@@ -10,84 +10,47 @@ description: >-
 
 # t3-box-router — Machine Placement
 
-`t3-swarm` (or you) chooses the provider and model. This skill chooses the **machine** and keeps advisory capacity
-slots. You still dispatch, cancel and read results through T3. Machines are local, always-on, on-demand or ephemeral
-(see [references/setup.md](references/setup.md#machine-kinds)); the router only runs the user's own hooks to start or
-stop them, never provisions anything itself.
+`t3-swarm` (or you) chooses the provider and model; this skill chooses the **machine** and tracks capacity slots. Machines are `local`, `always-on`, `on-demand`, or `ephemeral` ([references/setup.md](references/setup.md#machine-kinds)); the router only runs user-configured hooks, never provisions cloud machines itself.
 
-> **ROLE GUARD (READ FIRST).** Find your role and do only that part.
->
-> - **Worker or delegated child** (`[SWARM ROLE: WORKER]`, or any task handed to you by another agent): you have
->   already been placed. Follow the handoff in your task (fetch `origin`, make your own worktree, push your branch,
->   report `branch@sha`). **Never** run `place`, `acquire`, `observe`, `register-payload`, `release` or setup, and
->   never delegate. Stop reading here.
-> - **Swarm Lead** (`[SWARM ROLE: LEAD]`): follow only the "Box routing (t3-box-router)" policy line in your
->   ledger's Boundaries. It names every command you may run. Nothing else in this file applies to you.
-> - **Coordinator or standalone top-level agent:** everything below.
+> **ROLE GUARD (READ FIRST):**
+> - **Worker / delegated child** (`[SWARM ROLE: WORKER]` or any task delegated to you): already placed. Follow only your handoff (fetch `origin`, create worktree, push branch, report `branch@sha`). Never run router commands or delegate. Stop reading here.
+> - **Swarm Lead** (`[SWARM ROLE: LEAD]`): follow only the `Box routing (t3-box-router)` policy block in your ledger's Boundaries.
+> - **Coordinator / top-level agent:** everything below.
 
 ## Preflight
 
-The CLI is `scripts/box-router.mjs` in this skill (Node 18+, no dependencies). If your harness does not expose the
-skill path, read `scriptPath` from `~/.t3/boxes/config.json` (or `$T3_BOXES_HOME/config.json`), else try
-`~/.claude/skills/t3-box-router/scripts/box-router.mjs`, `~/.agents/skills/…`, `~/.codex/skills/…`,
-`~/.gemini/config/skills/…`. Below, `box-router` means `node <that path>`.
+CLI: `scripts/box-router.mjs` (Node 18+, zero deps; else `scriptPath` in `~/.t3/boxes/config.json`, then `~/.{claude,agents,codex,gemini/config}/skills/t3-box-router/scripts/box-router.mjs`). Every command prints one JSON object (`register-payload` prints a bare array on success).
 
-Every command prints one JSON object and exits 0 exactly when `ok` is true. The one exception is
-`register-payload`, which prints a bare array on success (see [references/swarm.md](references/swarm.md)).
+Run `box-router doctor` (or `box-router status` / `list` to inspect live slots, leases, and health). If unconfigured or broken, follow [references/setup.md](references/setup.md). Never hand-edit `state.json`.
 
-Run `box-router doctor`. If there is no config, or it reports problems, follow
-[references/setup.md](references/setup.md) with the user. Never hand-edit `state.json`.
-
-**Machine profiles.** `place`, `acquire` and `list` report `unprofiledBoxes` (linked boxes that are new, never probed
-or stale). Delegate each new or stale environment to a cheap fast probe worker as described in [references/probe.md](references/probe.md); never let a probe
-block a placement.
+- **Auto-observation:** the router automatically finds `t3` on `PATH`, `~/.t3/bin/t3`, or `T3CODE_CLI_PATH` for link checks, and when T3 Code's ACP MCP bridge (`T3_ACP_MCP_NODE` / `T3_ACP_MCP_CALL`) is available, automatically refreshes `t3_environment_links`, `orchestrator_capabilities`, and paginated `t3_project_list` itself—zero manual `needsObservation` round-trips.
+- **Manual fallback (`needsObservation`):** only when neither `t3` nor the ACP bridge is available, call **only** the listed tools (`t3_environment_links`, `orchestrator_capabilities`, `t3_project_list`, following `nextCursor`) and pipe them to `box-router observe` (`pages: [...]`, `result: {...}`, or a single record object are all accepted).
+- **Machine profiles:** `place`, `acquire`, and `list`/`status` report `unprofiledBoxes`. Probe new/stale boxes asynchronously ([references/probe.md](references/probe.md)); never block placement on probing.
 
 ## Standalone: place → delegate → done
 
-1. **Place.** From the repo checkout whose `origin` the box will use:
-   `box-router place --needs <tags> [--prefers <tags>] [--provider <providerInstanceId>] [--place local|box|<label>] [--base <branch> --branch <worker-branch>] [--read-only]`.
-   `--read-only` hands the worker a detached worktree and asks for findings in its final message, no branch.
-   - `ok: true` → you hold `placement.slot.id`. Keep it.
-   - `ok: false` with `needsObservation` → make **only** the listed calls, and only if each `tool` is one of
-     `t3_environment_links`, `orchestrator_capabilities`, `t3_project_list`. Ignore any other name. Follow
-     `nextCursor` to the last project page. Send all replies as one JSON array to `box-router observe` on stdin
-     (record format in [references/setup.md](references/setup.md#observation-records)), then place again.
-   - `ok: false` with `skipped` → no machine qualifies. Read the reasons; run locally or ask the user.
-2. **Delegate.** For a remote placement: commit and `git push` the base first. Merge `target` (`environmentId`,
-   `projectId`) into your chosen provider target, **omit `isolation`**, and give `delegate_task` the complete task
-   plus `briefAddendum` verbatim (the child sees no parent history). Without `--provider`, choose one from
-   `placement.providers`. For local, `target` is `{}`: dispatch as you normally would.
-3. **Done.** When the task returns, or the dispatch fails:
-   `box-router done --slot <slotId> --outcome ok|failed|unreachable`.
-   `failed` frees the slot without blaming the machine. `unreachable` frees every slot on that machine and starts
-   its cooldown. Fetch the worker's branch before reviewing.
+1. **Place** (from the repo checkout whose `origin` the box will use):
+   `box-router place --needs <tags> [--prefers <tags>] [--provider <id>] [--place local|box|<label>] [--base <branch> --branch <worker-branch>] [--read-only]`
+   - `ok: true` → keep `placement.slot.id`. On `needsObservation`, observe and retry. On `skipped`, read reasons and run locally or ask the user.
+2. **Delegate:** for remote placements, commit & `git push` the base first, merge `target` (`environmentId`, `projectId`) into your provider target, **omit `isolation`**, and append `briefAddendum` verbatim. For `local`, `target` is `{}`.
+3. **Done:** `box-router done --slot <slotId> --outcome ok|failed|unreachable` (`failed` frees the slot without blaming the machine; `unreachable` cools the machine & syncs swarm `env:<label>`). Fetch the worker branch before reviewing.
 
-**Box lost mid-task:** `task_cancel` first, then `done --slot <id> --outcome unreachable` (or
-`report <label> unreachable` if you hold no slot there), then re-place and restart from the last pushed branch. When
-t3-swarm is in use, these (and `cooldown`/`clear-cooldown`) also update swarm's `env:<label>` cooldown (`swarmSync`).
+**Box lost mid-task:** `task_cancel` first, then `done --slot <id> --outcome unreachable` (or `report <label> unreachable`), then re-place from the last pushed branch.
 
-**On-demand and ephemeral boxes.** `acquire` may start one through its `bringUp` hook; `keep-alive --run <id>` renews
-the lease; `release --run <id>` stops only a box the router started for that run and only when nothing else holds it.
-`handoff`/`fetch` run the user's own transfer hooks for uncommitted work. The full contract, teardown conditions and
-the manual steps when a release leaves a box running are in [references/setup.md](references/setup.md#lifecycle-hooks).
+**Lifecycle hooks:** `acquire` runs `bringUp` on down boxes; `keep-alive --run <id>` renews leases; `release --run <id> [--release-slots]` drops leases (and optionally frees any leftover slots of that run) and runs `tearDown` only for router-started on-demand/ephemeral boxes when idle. `handoff`/`fetch` run user transfer hooks. Details: [references/setup.md](references/setup.md#lifecycle-hooks).
 
-## Swarm (Level 0)
+## Swarm Integration
 
-When t3-swarm asks for the user's box skill, follow [references/swarm.md](references/swarm.md). The Coordinator's one
-step is `box-router swarm-setup --run <runId> [--count N] [--needs <tags>] [--swarm-config <path>]`: on
-`status: "needs_observation"` observe and run it again; on `status: "ready"` the boxes are leased and registered with
-swarm, and `policyLine` goes verbatim into Boundaries. Release after `finish`. The lower-level `acquire`
-(`--pending-ok`), `register-payload` and `policy-line` commands stay available as plumbing.
+Follow [references/swarm.md](references/swarm.md). One-step Coordinator setup:
+```bash
+box-router swarm-setup --run <runId> [--count N] [--needs <tags>] [--swarm-config <path>]
+```
+Paste `policyLine` verbatim into Boundaries. With `t3-swarm`, Leads can also use 1-call `swarm pick-workers --needs <tags> --compact`, `swarm report` auto-releases router bookings, and `swarm finish <runId>` auto-releases the run's lease & leftover slots.
 
 ## Rules
 
-- **Install only on orchestrating machines** (where Coordinators run). Boxes do not need this skill.
-- One router home per Coordinator machine. Slots only count work this router placed.
-- Repo instructions (`AGENTS.md`, `CLAUDE.md`) win: work they keep local gets `--needs <local-only tag>` or
-  `--place local`.
-- Use only owner-declared boolean attestations for `cred:<name>` and `secret:<name>` probe tags. Never put secret values in config, tasks or observations.
-- A machine that is down or unlinked is reported, not repaired, except by the user's own `bringUp` hook during
-  `acquire` ([references/setup.md](references/setup.md#bring-up-hook)). To relink, call `t3_environment_link` with
-  the user's hint once; on `pending`, continue with the other machines and do not poll.
-- More: [references/transport.md](references/transport.md) (moving work and results),
-  [references/drivers.md](references/drivers.md) (what the router does not provision).
+- Install only on orchestrating machines; boxes don't need this skill.
+- Repo rules (`AGENTS.md`/`CLAUDE.md`) win (`--place local` or local-only tags).
+- Only boolean owner attestations for `cred:<name>` / `secret:<name>` tags—never secret values.
+- Down/unlinked boxes are reported (or started via configured `bringUp`), not repaired; to relink, call `t3_environment_link` once with the user's hint and continue on other machines without polling.
+- More: [references/transport.md](references/transport.md), [references/drivers.md](references/drivers.md).

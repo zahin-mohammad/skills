@@ -33,6 +33,7 @@
 
 import { execFile } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
 import { DEFAULTS, ID_PATTERN, LABEL_PATTERN, RESERVED_LABELS, isoTime, parseTime } from "./store.mjs";
@@ -134,6 +135,25 @@ function itemsOf(page, key, index, tool, p) {
   return items;
 }
 
+/**
+ * Normalize common agent-authored observe payloads before validation:
+ *  - a bare single `{ tool, ... }` object -> `[record]`
+ *  - `result` / `page` / `reply` (object) or `results` (array) when `pages` is omitted -> `pages`
+ * Non-objects and objects without a `tool` string are returned untouched so validators reject them clearly.
+ */
+export function normalizeObservationRecords(input) {
+  const list = isObj(input) && typeof input.tool === "string" ? [input] : input;
+  if (!Array.isArray(list)) return list;
+  return list.map((rec) => {
+    if (!isObj(rec) || rec.pages !== undefined) return rec;
+    if (Array.isArray(rec.results)) return { ...rec, pages: rec.results };
+    for (const alias of ["result", "page", "reply"]) {
+      if (isObj(rec[alias])) return { ...rec, pages: [rec[alias]] };
+    }
+    return rec;
+  });
+}
+
 /** Parse and bound one observe record into reduced facts, or throw ObservationError. */
 function readRecord(rec, index) {
   if (!isObj(rec)) fail(index, null, "is not an object.");
@@ -141,9 +161,21 @@ function readRecord(rec, index) {
   if (!OBSERVABLE_TOOLS.includes(tool)) fail(index, null, `tool must be one of ${OBSERVABLE_TOOLS.join(", ")}.`);
   const args = rec.args === undefined ? {} : rec.args;
   if (!isObj(args)) fail(index, tool, "args must be an object.");
-  if (!Array.isArray(rec.pages) || rec.pages.length === 0) fail(index, tool, "pages must be a non-empty array of raw replies.");
-  if (rec.pages.length > LIMITS.pages) fail(index, tool, `has more than ${LIMITS.pages} pages.`);
-  const pages = rec.pages.map((reply, p) => {
+  const rawPages =
+    rec.pages !== undefined
+      ? rec.pages
+      : Array.isArray(rec.results)
+        ? rec.results
+        : isObj(rec.result)
+          ? [rec.result]
+          : isObj(rec.page)
+            ? [rec.page]
+            : isObj(rec.reply)
+              ? [rec.reply]
+              : null;
+  if (!Array.isArray(rawPages) || rawPages.length === 0) fail(index, tool, "pages must be a non-empty array of raw replies.");
+  if (rawPages.length > LIMITS.pages) fail(index, tool, `has more than ${LIMITS.pages} pages.`);
+  const pages = rawPages.map((reply, p) => {
     if (reply?.isError) fail(index, tool, `T3 reported an error on page ${p}.`);
     if (reply?.structuredContent != null) return reply.structuredContent;
     if (Array.isArray(reply?.content) && reply.content.length === 1 && reply.content[0]?.type === "text") {
@@ -291,21 +323,41 @@ export function mergeFactPatch(config, state, patch, now) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Router-read facts: t3 CLI and HTTPS probe
+// Router-read facts: t3 CLI, ACP MCP bridge and HTTPS probe
 
-/** Path of an executable `t3` on PATH, or null. */
-export function findT3(envPath = process.env.PATH || "") {
-  for (const dir of envPath.split(path.delimiter)) {
+function isExecutableFile(candidate) {
+  if (typeof candidate !== "string" || !candidate.trim()) return false;
+  try {
+    if (!fs.statSync(candidate).isFile()) return false;
+    fs.accessSync(candidate, fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Path of an executable `t3` binary, or null.
+ * Searches PATH first (so user/test overrides win), then ~/.t3/bin/t3, then T3CODE_CLI_PATH.
+ * When an explicit envPath string is provided (e.g. unit tests), searches only that path.
+ */
+export function findT3(envPath, { env = process.env, homedir = os.homedir(), platform = process.platform } = {}) {
+  const explicitPath = envPath !== undefined;
+  const names = platform === "win32" ? ["t3.exe", "t3.cmd", "t3"] : ["t3"];
+  const searchPath = explicitPath ? envPath || "" : env?.PATH || "";
+  for (const dir of searchPath.split(path.delimiter)) {
     if (!dir) continue;
-    const candidate = path.join(dir, "t3");
-    try {
-      if (fs.statSync(candidate).isFile()) {
-        fs.accessSync(candidate, fs.constants.X_OK);
-        return candidate;
-      }
-    } catch {
-      // keep looking
+    for (const name of names) {
+      const candidate = path.join(dir, name);
+      if (isExecutableFile(candidate)) return candidate;
     }
+  }
+  if (!explicitPath) {
+    for (const name of names) {
+      const defaultBin = path.join(homedir, ".t3", "bin", name);
+      if (isExecutableFile(defaultBin)) return defaultBin;
+    }
+    if (isExecutableFile(env?.T3CODE_CLI_PATH)) return env.T3CODE_CLI_PATH;
   }
   return null;
 }
@@ -313,7 +365,90 @@ export function findT3(envPath = process.env.PATH || "") {
 function resolveT3(opts) {
   if (opts.t3Bin === false) return null;
   if (typeof opts.t3Bin === "string") return opts.t3Bin;
-  return findT3();
+  return findT3(undefined, { env: opts.env || process.env });
+}
+
+export function acpObserveEnabled(opts = {}) {
+  if (opts.acpObserve === false) return false;
+  if (opts.acpObserve !== true && !opts.callAcp && opts.t3Bin !== undefined) return false;
+  const env = opts.env || process.env;
+  if (String(env.T3_BOXES_ACP_OBSERVE || "").toLowerCase() === "off") return false;
+  return Boolean(opts.callAcp || (env.T3_ACP_MCP_NODE && env.T3_ACP_MCP_NODE.trim()) || (env.T3_ACP_MCP_CALL && env.T3_ACP_MCP_CALL.trim()));
+}
+
+function encodeAcpJson(payload) {
+  return JSON.stringify(payload).replace(/[^\x00-\x7f]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
+}
+
+/** Call a read-only T3 MCP tool through the documented ACP CLI bridge (async, never rejects). */
+export function callAcpMcpAsync(toolName, payload = {}, { env = process.env, timeoutMs = DEFAULT_T3_TIMEOUT_MS, platform = process.platform } = {}) {
+  return new Promise((resolve) => {
+    const nodeBin = env.T3_ACP_MCP_NODE?.trim();
+    const entrypoint = env.T3_ACP_MCP_ENTRYPOINT?.trim();
+    const winBin = env.T3_ACP_MCP_CALL?.trim();
+    if (!nodeBin && !winBin) {
+      resolve({ ok: false, error: "ACP MCP CLI bridge unavailable." });
+      return;
+    }
+    let bin;
+    let args;
+    let childEnv = env;
+    if (nodeBin) {
+      bin = nodeBin;
+      args = [...(entrypoint ? [entrypoint] : []), "acp-mcp-call", toolName, "-"];
+      childEnv = { ...env, ELECTRON_RUN_AS_NODE: "1" };
+    } else if (platform === "win32" && /\.(cmd|bat)$/i.test(winBin)) {
+      bin = env.ComSpec || "cmd.exe";
+      args = ["/d", "/s", "/c", winBin, toolName, "-"];
+    } else {
+      bin = winBin;
+      args = [toolName, "-"];
+    }
+    const child = execFile(
+      bin,
+      args,
+      { timeout: timeoutMs, maxBuffer: LIMITS.t3OutputBytes, windowsHide: true, env: childEnv },
+      (err, stdout) => {
+        if (err) {
+          const why = err.killed ? `timed out after ${timeoutMs} ms` : sanitizeError(err.message) || "failed";
+          resolve({ ok: false, error: `acp-mcp-call ${toolName} ${why}.` });
+          return;
+        }
+        try {
+          const parsed = JSON.parse(String(stdout || "").trim());
+          if (parsed?.isError === true) {
+            resolve({ ok: false, error: `acp-mcp-call ${toolName} returned an error.` });
+            return;
+          }
+          resolve({ ok: true, reply: parsed });
+        } catch (parseErr) {
+          resolve({ ok: false, error: `acp-mcp-call ${toolName} returned invalid JSON: ${sanitizeError(parseErr.message)}` });
+        }
+      },
+    );
+    try {
+      child.stdin?.end(encodeAcpJson(payload));
+    } catch {
+      // handled by execFile callback
+    }
+  });
+}
+
+async function readAcpProjects(environmentId, { callAcp, env, timeoutMs }) {
+  const pages = [];
+  let cursor = undefined;
+  for (let i = 0; i < LIMITS.pages; i++) {
+    const args = cursor === undefined ? { environmentId } : { environmentId, cursor };
+    const r = await callAcp("t3_project_list", args, { env, timeoutMs });
+    if (!r.ok) return { ok: false, error: r.error };
+    const page = r.reply?.structuredContent ?? r.reply;
+    pages.push(r.reply);
+    if (!isObj(page) || page.nextCursor === undefined || page.nextCursor === null) {
+      return { ok: true, pages };
+    }
+    cursor = page.nextCursor;
+  }
+  return { ok: false, error: `t3_project_list exceeded ${LIMITS.pages} pages.` };
 }
 
 /**
@@ -445,6 +580,12 @@ export async function refreshFactsDetailed(config, state, now, opts = {}) {
 
   const needLink = machines.filter(([label, m]) => opts.force || !fresh(current(label, m.environmentId).link, now));
   const t3 = { available: false };
+  const useAcp = acpObserveEnabled(opts);
+  const callAcp = opts.callAcp || callAcpMcpAsync;
+  const acpEnv = opts.env || process.env;
+  const acpTimeout = opts.t3TimeoutMs ?? DEFAULT_T3_TIMEOUT_MS;
+  const resolvedLinkByLabel = new Map();
+
   if (needLink.length > 0 || opts.links === "read") {
     const bin = resolveT3(opts);
     if (bin) {
@@ -460,9 +601,71 @@ export async function refreshFactsDetailed(config, state, now, opts = {}) {
           const l = byEnv.get(m.environmentId);
           const value = l ? { status: l.status, access: l.access, expiresAt: l.expiresAt, lastError: l.lastError } : null;
           put(label, m.environmentId, "link", envelope("t3-cli", now, linkTtlMs(config), value));
+          resolvedLinkByLabel.set(label, value);
         }
       } else t3.error = read.error;
     }
+    if (!t3.ok && useAcp) {
+      const acpLinks = await callAcp("t3_environment_links", {}, { env: acpEnv, timeoutMs: acpTimeout });
+      if (acpLinks.ok) {
+        try {
+          const parsed = readRecord({ tool: "t3_environment_links", args: {}, pages: [acpLinks.reply] }, 0);
+          t3.available = true;
+          t3.ok = true;
+          t3.source = "t3-acp";
+          const allLinks = Array.from(parsed.links, ([environmentId, l]) => ({ environmentId, ...l }));
+          if (opts.links === "keep" || opts.links === "read") t3.links = allLinks;
+          for (const [label, m] of needLink) {
+            const l = parsed.links.get(m.environmentId);
+            const value = l ? { status: l.status, access: l.access, expiresAt: l.expiresAt, lastError: l.lastError } : null;
+            put(label, m.environmentId, "link", envelope("t3-acp", now, linkTtlMs(config), value));
+            resolvedLinkByLabel.set(label, value);
+          }
+        } catch (err) {
+          t3.error = sanitizeError(err?.message) || "ACP link reply was not usable.";
+        }
+      } else if (!t3.available) {
+        t3.error = acpLinks.error;
+      }
+    }
+  }
+
+  // When T3's ACP MCP bridge is available, also auto-refresh stale provider & project facts for reachable boxes
+  // so callers never hit a manual needsObservation round-trip.
+  if (useAcp) {
+    const factTasks = [];
+    for (const [label, m] of machines) {
+      const cur = current(label, m.environmentId);
+      const linkVal = resolvedLinkByLabel.has(label) ? resolvedLinkByLabel.get(label) : fresh(cur.link, now) ? cur.link.value : null;
+      if (linkVal?.status !== "reachable") continue;
+      if (opts.force || !fresh(cur.providers, now)) {
+        factTasks.push(
+          callAcp("orchestrator_capabilities", { environmentId: m.environmentId }, { env: acpEnv, timeoutMs: acpTimeout }).then((res) => {
+            if (!res.ok) return;
+            try {
+              const parsed = readRecord({ tool: "orchestrator_capabilities", args: { environmentId: m.environmentId }, pages: [res.reply] }, 0);
+              put(label, m.environmentId, "providers", envelope("t3-acp", now, factTtlMs(config), parsed.providers));
+            } catch {
+              // fail open; needsObservation still works if a reply is malformed
+            }
+          }),
+        );
+      }
+      if (opts.force || !fresh(cur.projects, now)) {
+        factTasks.push(
+          readAcpProjects(m.environmentId, { callAcp, env: acpEnv, timeoutMs: acpTimeout }).then((res) => {
+            if (!res.ok) return;
+            try {
+              const parsed = readRecord({ tool: "t3_project_list", args: { environmentId: m.environmentId }, pages: res.pages }, 0);
+              put(label, m.environmentId, "projects", envelope("t3-acp", now, factTtlMs(config), parsed.projects));
+            } catch {
+              // fail open
+            }
+          }),
+        );
+      }
+    }
+    if (factTasks.length) await Promise.all(factTasks);
   }
 
   const probes = {};
@@ -510,6 +713,19 @@ export async function discover(config, opts = {}) {
       links = read.links;
       source = "t3-cli";
     } else warnings.push(read.error);
+  }
+  if (!links && opts.records === undefined && acpObserveEnabled(opts)) {
+    const callAcp = opts.callAcp || callAcpMcpAsync;
+    const acpLinks = await callAcp("t3_environment_links", {}, { env: opts.env || process.env, timeoutMs: opts.t3TimeoutMs ?? DEFAULT_T3_TIMEOUT_MS });
+    if (acpLinks.ok) {
+      try {
+        const parsed = readRecord({ tool: "t3_environment_links", args: {}, pages: [acpLinks.reply] }, 0);
+        links = Array.from(parsed.links, ([environmentId, l]) => ({ environmentId, ...l }));
+        source = "t3-acp";
+      } catch (err) {
+        warnings.push(sanitizeError(err?.message) || "ACP link reply was not usable.");
+      }
+    } else warnings.push(acpLinks.error);
   }
   if (!links && opts.records !== undefined) {
     const records = Array.isArray(opts.records) ? opts.records : [opts.records];
