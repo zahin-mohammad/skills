@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { fixture, initRun } from './helpers.mjs';
+import { completeLedger, fixture, initRun } from './helpers.mjs';
 import { buildStatusPrompt } from '../../skills/t3-swarm/scripts/swarm-schedule.mjs';
 import { classifyWorker, judgeRun, parseBoxProbe, ledgerRowsBySlot, routerWorkerBranch } from '../../skills/t3-swarm/scripts/swarm-watch.mjs';
 
@@ -231,7 +231,7 @@ test('watchdog arm/disarm: without the ACP bridge it hands back the schedule_tas
   assert.equal(f.swOk('pick-worker', 'fast:low', '--run', f.runId).watchdog, undefined, 'no nudge once armed');
 
   const ledger = path.join(f.runsDir, `${f.runId}.md`);
-  fs.writeFileSync(ledger, fs.readFileSync(ledger, 'utf8').replace('Status:** RUNNING', 'Status:** COMPLETE'));
+  completeLedger(ledger);
   const fin = f.swOk('finish', f.runId);
   assert.equal(fin.pendingWatchdogDelete.scheduledTaskId, 'sched-1');
   assert.ok(fin.companions.some((p) => p.endsWith('.workers.json')));

@@ -58,6 +58,36 @@ test('a batch larger than the cap is refused for a run without --force-wave', (t
   assert.match(f.sw('pick-workers', 'fast', 'fast', 'fast', 'fast', 'fast').json.error, /exceeding maxParallelWorkers/);
 });
 
+test('a run can fill a wider worker pool without changing the configured cap', (t) => {
+  const f = fixture(t, { config: (config) => { config.defaults.maxParallelWorkers = 2; } });
+  const { runId, maxParallelWorkers } = f.swOk('init', 'wide', '--max-parallel', '5');
+  assert.equal(maxParallelWorkers, 5);
+  const picks = f.swOk('pick-workers', ...Array(4).fill('fast'), '--run', runId);
+  assert.equal(picks.wave.cap, 5);
+  assert.equal(f.sw('pick-workers', 'fast', 'fast', '--run', runId).json.localAvailable, 1);
+  assert.equal(f.swOk('pick-worker', 'fast', '--run', runId).wave.localInFlight, 5);
+  assert.equal(f.sw('pick-workers', 'fast', 'fast', 'fast').status, 1);
+  assert.match(f.sw('init', 'invalid', '--max-parallel', '2.5').json.error, /positive integer/);
+});
+
+test('rolling refills count existing picks against the soft provider session limit', (t) => {
+  const f = fixture(t, { config: (config) => { config.weights.maxSessionsPerBucket = 1; } });
+  const run = initRun(f);
+  const first = f.swOk('pick-worker', 'fast', '--run', run);
+  assert.equal(first.bucket, 'claudeAgent');
+  const refill = f.swOk('pick-worker', 'fast', '--run', run);
+  assert.equal(refill.bucket, 'codex');
+  assert.ok(!refill.candidates.some((candidate) => candidate.bucket === first.bucket));
+});
+
+test('workstreams use all of the run cap without exceeding it', (t) => {
+  const f = fixture(t);
+  const { streams } = f.swOk('init', 'split', '--max-parallel', '5', '--streams', 'ios,android');
+  assert.deepEqual(streams.map(({ maxParallel }) => maxParallel), [3, 2]);
+  const invalid = f.sw('init', 'split', '--max-parallel', '1', '--streams', 'ios,android');
+  assert.match(invalid.json.error, /at least one worker per workstream/);
+});
+
 test('workstream waves use the stream ledger\'s maxParallel and their own key', (t) => {
   const f = fixture(t);
   const run = initRun(f, 'streams', '--streams', 'ios,android'); // 4 total -> 2 per stream

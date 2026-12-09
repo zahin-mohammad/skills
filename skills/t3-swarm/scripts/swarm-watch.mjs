@@ -321,7 +321,7 @@ export function buildWatchdogPrompt({ runId, scriptPath, configPath = null }) {
     `Lead watchdog tick for t3-swarm run \`${runId}\` (you are this run's Lead; [SWARM ROLE: LEAD]).`,
     `1. Run \`node "${scriptPath}" watchdog --run ${runId}${cfg}\`.`,
     "2. For each worker under `stalled` or `unverified`: `t3_thread_read` its thread (`view: \"activity\"`, `limit: 5`). No tool call in the last 20 min means it is stuck: `task_cancel` it, salvage its branch (`git fetch origin`; it pushes WIP), `report --outcome blocked --slot <slot>`, and re-dispatch a finishing pass from its last commit. Never read a thread whose worker already returned.",
-    "3. Keep waves full: start any queued task that has a free slot (`dispatched` after each).",
-    "4. If the run's work is all merged and verified, finish as your brief says (disarm this watchdog first). Otherwise end this turn with no message and no `STATUS:` line.",
+    "3. Read the ledger. Reconcile returned workers, refill free slots with ready tasks, and act on any goal criterion you can move forward while others run.",
+    "4. Continue from the next unmet criterion if the run is idle and has an available next step. Finish only after verifying the Completion Checklist and running `goal-check` as your brief says. If waiting on active workers, end silently without a `STATUS:` line.",
   ].join("\n");
 }

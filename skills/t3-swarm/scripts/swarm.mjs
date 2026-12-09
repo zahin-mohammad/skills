@@ -84,6 +84,7 @@ const KNOWN_COMMANDS = new Set([
   "status",
   "init",
   "finish",
+  "goal-check",
   "pick-lead",
   "pick-worker",
   "pick-workers",
@@ -1794,6 +1795,18 @@ const waveKeyOf = (run, stream) => (run ? (stream ? `${run}#${stream}` : run) : 
 function ledgerText(file) {
   try { return fs.readFileSync(file, "utf8"); } catch { return ""; }
 }
+function goalGaps(text) {
+  const sections = text.replace(/\r\n/g, "\n").split(/^## /m).map((section) => section.split("\n"));
+  const checklist = sections.find(([heading]) => heading.trim() === "Completion Checklist");
+  if (!checklist) return null;
+  const criteria = checklist.filter((line) => /^\s*[-*+] \[[ xX]\] /.test(line));
+  const tasks = sections.find(([heading]) => heading.trim() === "Tasks") || [];
+  return [
+    ...(criteria.length ? [] : ["Add at least one completion criterion."]),
+    ...criteria.filter((line) => !/^\s*[-*+] \[[xX]\] .+ \| evidence: \S/.test(line)),
+    ...tasks.filter((line) => /^\s*[-*+] \[ \] /.test(line)),
+  ];
+}
 function scopeLedger(run, stream) {
   return stream && fs.existsSync(streamLedgerPath(run, stream)) ? streamLedgerPath(run, stream) : runLedgerPath(run);
 }
@@ -1837,7 +1850,15 @@ async function pickWave(config, health, specs, opts) {
   const booked = [];
   const rollback = () => { for (const id of booked) routerRelease(script, id); };
   const base = delegate ? integrationBranchOf(run, stream) : null;
+  const active = health.activeWaves[waveKey] || [];
   const batchCounts = new Map();
+  if (weightsCfg(config).maxSessionsPerBucket && active.length) {
+    const configuredBuckets = new Map(configuredEntries(config).map(({ entry }) => [entryId(entry), getBucket(config, entry)]));
+    for (const worker of active) {
+      const bucket = worker.bucket || configuredBuckets.get(worker.model);
+      if (bucket) batchCounts.set(bucket, (batchCounts.get(bucket) || 0) + 1);
+    }
+  }
   const envBatch = new Map();
   const picks = [];
   for (const spec of specs) {
@@ -1887,24 +1908,25 @@ async function pickWave(config, health, specs, opts) {
   }
 
   const cap = waveCap(config, run, stream);
-  const inFlight = waveKey ? localInFlight(health.activeWaves[waveKey]) : 0;
+  const inFlight = localInFlight(active);
   const adding = picks.filter((p) => !p.placement?.remote).length;
   if (waveKey && !forceWave && inFlight + adding > cap) {
     rollback();
-    const list = (health.activeWaves[waveKey] || []).filter((w) => !w.remote);
     return {
       ok: false,
       status: "wave_cap",
       error: `${inFlight} local worker(s) are still in flight for ${waveKey} and this asks for ${adding} more: over the wave cap of ${cap} (maxParallel).`,
-      inFlight: list,
+      cap,
+      localAvailable: Math.max(0, cap - inFlight),
+      inFlight: active.filter((w) => !w.remote),
       hint: `Report each worker that has returned: report --run ${run}${stream ? ` --stream ${stream}` : ""} --slot <waveSlot> --model <provider:model> --outcome done|blocked|quota. Or pass --force-wave when the extra load is intended.`,
     };
   }
   if (waveKey) {
     const at = new Date().toISOString();
     health.activeWaves[waveKey] = [
-      ...(health.activeWaves[waveKey] || []),
-      ...picks.map((p) => ({ id: p.waveSlot, at, model: `${p.provider}:${p.model}`, tier: `${p.tier}:${p.depth}`, environment: p.placement?.environment || "local", remote: Boolean(p.placement?.remote), ...(p.placement?.via ? { via: p.placement.via } : {}) })),
+      ...active,
+      ...picks.map((p) => ({ id: p.waveSlot, at, model: `${p.provider}:${p.model}`, bucket: p.bucket, tier: `${p.tier}:${p.depth}`, environment: p.placement?.environment || "local", remote: Boolean(p.placement?.remote), ...(p.placement?.via ? { via: p.placement.via } : {}) })),
     ];
   }
   const buckets = [...new Set(picks.flatMap((p) => p.eligibleBuckets || []))];
@@ -2252,8 +2274,10 @@ async function main() {
 Commands:
   doctor                                   Validate config, buckets, write access & paths
   status                                   Show leads, resolved buckets, cooldowns & recent runs
-  init <slug> [--goal "..."] [--streams a,b]  Create the run ledger; --streams adds one Lead per workstream
-                                           (a ledger + branch each, and a board the Leads coordinate on)
+  init <slug> [--goal "..."] [--max-parallel n] [--streams a,b]
+                                           Create the run ledger; --max-parallel sets this run's local worker cap
+                                           (--streams divides it across workstreams)
+  goal-check --run <id> [--stream name]     Check the ledger for open tasks or criteria missing evidence
   finish <run-id> [--force] [--delete-remote-branch] [--keep-boxes]
                                            Archive a run (and its workstream ledgers/board) once Status: COMPLETE;
                                            auto-releases t3-box-router leases (unless --keep-boxes) and cleans up
@@ -2900,6 +2924,28 @@ load then; prefer Mode 1 or solo.
     return;
   }
 
+  if (cmd === "goal-check") {
+    const run = typeof flags.run === "string" ? path.basename(flags.run, ".md") : null;
+    const stream = flags.stream;
+    if (!run || (stream !== undefined && !runStreams(run).includes(stream))) {
+      out({ ok: false, error: "Usage: swarm.mjs goal-check --run <run-id> [--stream <existing-workstream>]" }, 1);
+      return;
+    }
+    const statePath = scopeLedger(run, stream);
+    const ledger = ledgerText(statePath);
+    if (!ledger) {
+      out({ ok: false, error: `Run ledger not found or empty: ${statePath}` }, 1);
+      return;
+    }
+    const remaining = goalGaps(ledger);
+    if (remaining === null) {
+      out({ ok: false, status: "missing_checklist", statePath, error: "Add a Completion Checklist to the ledger." }, 1);
+      return;
+    }
+    out({ ok: remaining.length === 0, statePath, remaining }, remaining.length ? 1 : 0);
+    return;
+  }
+
   if (cmd === "finish") {
     const runId = positional[1];
     if (!runId) {
@@ -2929,7 +2975,13 @@ load then; prefer Mode 1 or solo.
       return;
     }
     const runIdOf = path.basename(fileName, ".md");
-    const baseBranch = fs.readFileSync(src, "utf8").match(/\*\*Git Base:\*\* `([^`@]+)@/)?.[1] || null;
+    const runLedger = fs.readFileSync(src, "utf8");
+    const remaining = goalGaps(runLedger);
+    if (remaining?.length && !flags.force) {
+      out({ ok: false, status: "goal_incomplete", remaining, error: "Resolve the outstanding goal checks and tasks before finishing." }, 1);
+      return;
+    }
+    const baseBranch = runLedger.match(/\*\*Git Base:\*\* `([^`@]+)@/)?.[1] || null;
     const viewerStopped = stopViewer(runIdOf);
     const leadWatchdog = readWorkerRecords(RUNS_DIR, runIdOf).leadWatchdog;
     let watchdogDeleted = false;
@@ -3324,6 +3376,12 @@ load then; prefer Mode 1 or solo.
   }
 
   if (cmd === "init") {
+    const requestedParallel = flags["max-parallel"];
+    const parallelOverride = typeof requestedParallel === "string" && /^\d+$/.test(requestedParallel) ? Number(requestedParallel) : NaN;
+    if (requestedParallel !== undefined && (!Number.isSafeInteger(parallelOverride) || parallelOverride < 1)) {
+      out({ ok: false, error: "--max-parallel must be a positive integer." }, 1);
+      return;
+    }
     const slug = slugify(positional[1] || "task");
     const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
     const rand = crypto.randomBytes(2).toString("hex");
@@ -3337,8 +3395,11 @@ load then; prefer Mode 1 or solo.
     const leadBriefPath = path.join(REFERENCES_DIR, "lead-brief.md");
     const workerBriefPath = path.join(REFERENCES_DIR, "worker-brief.md");
     const maxWorkerLoops = config.defaults?.maxWorkerLoops ?? 2;
-    const maxParallelWorkers = config.defaults?.maxParallelWorkers ?? 4;
+    const maxParallelWorkers = requestedParallel === undefined ? config.defaults?.maxParallelWorkers ?? 4 : parallelOverride;
     const worktreeForParallelEdits = config.defaults?.worktreeForParallelEdits !== false;
+    const completionChecklist = `## Completion Checklist
+- [ ] (Replace this with one row per required outcome; append | evidence: <reference> when verified)
+`;
     const content = `# Swarm Run: ${runId}
 - **Status:** RUNNING
 
@@ -3354,6 +3415,7 @@ load then; prefer Mode 1 or solo.
         : ""
     }
 
+${completionChecklist}
 ## Tasks
 - [ ] (Lead fills concise rows: task | tier:depth | taskId:<id> | branch@sha | loops:0 | pending)
 
@@ -3367,9 +3429,13 @@ load then; prefer Mode 1 or solo.
         return;
       }
       const { streams } = parsedStreams;
-      // Worker budget is shared: N Leads each running maxParallelWorkers would multiply machine load.
-      const total = config.defaults?.maxParallelWorkersTotal ?? maxParallelWorkers;
-      const perStream = Math.max(1, Math.floor(total / streams.length));
+      const total = requestedParallel === undefined ? config.defaults?.maxParallelWorkersTotal ?? maxParallelWorkers : parallelOverride;
+      if (!Number.isSafeInteger(total) || total < streams.length) {
+        out({ ok: false, error: `Local worker cap (${total}) must allow at least one worker per workstream (${streams.length}). Use fewer workstreams or set --max-parallel.` }, 1);
+        return;
+      }
+      const perStream = Math.floor(total / streams.length);
+      const streamCaps = new Map(streams.map((st, i) => [st, perStream + Number(i < total % streams.length)]));
       const boardPath = boardFilePath(runId);
       const branchOf = (st) => (integrationBranch ? `${integrationBranch}--${st}` : null); // not swarm/<id>/<st>: git can't nest refs under a branch
       const runtime = (extra) =>
@@ -3394,6 +3460,7 @@ ${streams.map((st) => `- ${st} | ledger: \`${streamLedgerPath(runId, st)}\` | br
 ## Contracts
 - (Shared interfaces every workstream honours, one owner each: API shapes, data/save formats, string keys, events, flags. Changes go through the board.)
 
+${completionChecklist}
 ## Tasks
 - [ ] (Integration pass: merge order, conflicts, full gate result)
 
@@ -3411,8 +3478,9 @@ ${streams.map((st) => `- ${st} | ledger: \`${streamLedgerPath(runId, st)}\` | br
 - **Verify:** targeted (workers): (narrowest test/lint command per area) | stream gate (this Lead, once, on the stream branch): (command); the full gate runs once in the integration pass
 - **Boundaries:** the run ledger's boundaries apply here too, plus: (this workstream's share of shared limits)
 - **Config:** \`${configPath}\` (${configSource})
-- **Runtime:** ${runtime({ maxParallel: perStream, stream: st })}${gitLine(branchOf(st))}
+- **Runtime:** ${runtime({ maxParallel: streamCaps.get(st), stream: st })}${gitLine(branchOf(st))}
 
+${completionChecklist}
 ## Tasks
 - [ ] (Lead fills concise rows: task | tier:depth | taskId:<id> | branch@sha | loops:0 | pending)
 
@@ -3431,7 +3499,7 @@ ${streams.map((st) => `- ${st} | ledger: \`${streamLedgerPath(runId, st)}\` | br
         runId,
         statePath,
         boardPath,
-        streams: streams.map((st) => ({ name: st, statePath: streamLedgerPath(runId, st), branch: branchOf(st), maxParallel: perStream })),
+        streams: streams.map((st) => ({ name: st, statePath: streamLedgerPath(runId, st), branch: branchOf(st), maxParallel: streamCaps.get(st) })),
         configPath,
         configSource,
         scriptPath: SCRIPT_PATH,
@@ -3509,8 +3577,13 @@ ${streams.map((st) => `- ${st} | ledger: \`${streamLedgerPath(runId, st)}\` | br
         const board = readBoard(runId);
         const issues = board ? unsettled(boardState(board.posts, names)) : [];
         for (const st of names) {
-          const s = readLedgerStatus(streamLedgerPath(runId, st));
+          const file = streamLedgerPath(runId, st);
+          const s = readLedgerStatus(file);
           if (s !== "COMPLETE") issues.unshift({ workstream: st, status: s || "unknown" });
+          else {
+            const remaining = goalGaps(ledgerText(file));
+            if (remaining?.length) issues.unshift({ workstream: st, status: "goal_incomplete", remaining });
+          }
         }
         if (issues.length) {
           return {
@@ -4185,6 +4258,7 @@ function renderLeadBriefFile({ runId, stream, config, configPath, leadBucket }) 
     WORKTREE_PARALLEL: String(worktreeParallel),
     MAX_LOOPS: String(maxLoops),
     MAX_PARALLEL: String(maxParallel),
+    RUN_SCOPE_ARGS: `--run ${runId}${stream && stream !== "integrate" ? ` --stream ${stream}` : ""}`,
     STREAM: streamLabel,
   };
   const text = tmpl.replace(/\{\{([A-Z0-9_]+)\}\}/g, (m, key) => (Object.prototype.hasOwnProperty.call(vars, key) ? vars[key] : m));

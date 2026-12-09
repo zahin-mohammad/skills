@@ -114,7 +114,7 @@ If your subscriptions differ in size, tell the router. Each billing bucket gets 
 - **The Lead's own bucket is scaled, not excluded:** `leadBucketMultiplier` (default `0.5`) applies to `--avoid` buckets. Under a Claude Lead the example becomes Claude and Codex about 43% each, Gemini 9%, Cline 4%.
 - **Weight `0` means "only when nothing else is available"**: for workers, and for leads it means failover-only.
 - **Leads:** `"priority"` (default) always takes the first healthy lead in list order. `"weighted"` rotates leads across runs by their `weight` (the example: Astra leads 2 runs in 3, Fable 1, Argon only if both are out). `pick-lead --run <run-id>` keeps a run's Lead fixed, so calling it again never changes it.
-- **Optional `maxSessionsPerBucket`** caps live sessions on one bucket in a wave, the Lead's included. Waves no longer have to use a different bucket per worker, so set it to `2` if you want that spread back; `3` caps concurrency with little effect on shares.
+- **Optional `maxSessionsPerBucket`** favors buckets below the session limit, counting in-flight picks across dispatch calls and the Lead when its bucket is passed via `--avoid`. The router can exceed this soft limit if every eligible bucket has reached it.
 - Weights balance the **number of tasks**, not tokens: a Lead session or an Opus task uses far more quota than a Haiku task. When a big bucket is in cooldown, part of its share moves to the others.
 - `doctor` prints every entry's weight and rejects weight keys that match no configured bucket, so a typo can't silently leave a bucket at weight 1.
 
@@ -139,6 +139,12 @@ T3 wakes a Lead only when a worker returns, so a worker that hangs or dies quiet
 - The watchdog reads progress from output: the run's branches on `origin`, each local worker's worktree, and, with `boxProbe`, file changes and live processes in a box worker's worktree. `boxProbe` is any command that runs one shell command on that box (for example an ssh wrapper); the watchdog appends a short POSIX script that needs GNU `find` and `/proc` (Linux). Without it, box workers are judged by the WIP commits they push.
 - The Lead records each dispatch (`dispatched --slot <waveSlot> --thread <childThreadId>`) so the watchdog knows each worker's thread and branch; runs without records fall back to the in-flight picks.
 - The check-in is a thread-bound T3 `schedule_task` (or `swarm.mjs status-schedule create` over T3 Code's ACP MCP CLI bridge on harnesses that omit `schedule_task`), deleted when the run finishes, escalates or is cancelled. Not used in Mode 1, and ignored in repo `.t3-swarm.json` overrides.
+
+### Set a swarm goal and keep workers moving
+
+Start a full swarm with an outcome you can verify. For example, “Migrate every service to the new configuration format, prove old files still load, and pass the integration suite.” The run ledger holds the goal and checklist across worker returns and Lead failovers. The Lead updates the backlog as it discovers new work, and fills each open slot when an independent task is ready. Before completion, it records the command result or artifact that proves each criterion and runs `goal-check`. The command checks the ledger entries. The Lead and Coordinator verify the evidence itself.
+
+The configured `maxParallelWorkers` limits concurrent local workers. For a large run, pass `init --max-parallel <n>` to set a cap for that run. Pick the cap based on how many independent tasks can run, what the machines can handle, and available provider quota. Linked machines can add slots through the box router. A small pool handling many scoped tasks works well when several changes share one file. For example, assign read-only workers to check upgrade compatibility or map dependents while one writer updates the shared dependency lockfile.
 
 ### Several Leads in one run (workstreams)
 
@@ -257,8 +263,8 @@ node "$SCRIPT" init "billing-webhooks" --goal "Add Stripe webhook handler + test
 # Pick the Lead for a run (sticks to the run; falls back to the heavy worker pool if every lead is out)
 node "$SCRIPT" pick-lead --depth high --run <run-id>
 
-# Several Leads: one workstream each, coordinating on the run's board
-node "$SCRIPT" init "feature-x" --goal "Ship feature X" --streams ios,android,web
+# Several Leads: one workstream each, sharing six local worker slots
+node "$SCRIPT" init "feature-x" --goal "Ship feature X" --max-parallel 6 --streams ios,android,web
 node "$SCRIPT" pick-lead --depth high --run <run-id> --stream ios
 node "$SCRIPT" post <run-id> --from ios --kind claim --paths "app/ios,shared/api" "iOS screens + API model"
 node "$SCRIPT" post <run-id> --from ios --kind contract --owner android "GET /items returns {id,name,offline}"
@@ -270,7 +276,7 @@ node "$SCRIPT" pick-lead --run <run-id> --stream integrate    # final merge + fu
 node "$SCRIPT" pick-worker balanced:medium
 
 # Pick a parallel wave of workers in one call, weighting the active Lead's bucket down (Mode 2)
-node "$SCRIPT" pick-workers heavy:high balanced:medium fast:low --avoid codex
+node "$SCRIPT" pick-workers heavy:high balanced:medium fast:low --run <run-id> --avoid codex
 
 # Boxes: record the boxes your box skill brought up for this run, with what T3 says about each
 node "$SCRIPT" boxes register --run <run-id> '[{"label":"box-1","environmentId":"<id>","providers":["claudeAgent","codex"],"projects":{"github.com/owner/my-app":"<project id>"}}]'
@@ -294,7 +300,8 @@ node "$SCRIPT" dispatched --slot <waveSlot> --thread <childThreadId> --branch <b
 node "$SCRIPT" watchdog --run <runId> --since 30m
 node "$SCRIPT" watchdog arm --run <runId>
 
-# Archive a run once its ledger says Status: COMPLETE (--force for an abandoned run)
+# Check completion evidence and archive a completed run
+node "$SCRIPT" goal-check --run <run-id>
 node "$SCRIPT" finish <run-id>
 ```
 

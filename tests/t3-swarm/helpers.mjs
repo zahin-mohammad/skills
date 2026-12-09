@@ -124,6 +124,14 @@ export function initRun(f, slug = 'test', ...extra) {
   return f.swOk('init', slug, ...extra).runId;
 }
 
+export function completeLedger(file) {
+  const ledger = fs.readFileSync(file, 'utf8')
+    .replace('**Status:** RUNNING', '**Status:** COMPLETE')
+    .replace(/(## Completion Checklist\n)- \[ \] [^\n]+/, '$1- [x] Goal verified | evidence: verified test result')
+    .replace(/(## Tasks\n)- \[ \] [^\n]+/, '$1- [x] Implemented and verified');
+  fs.writeFileSync(file, ledger);
+}
+
 /** Configure box-router with one always-on box and feed it fresh observations (as the integration test does). */
 export function setupRouter(f, { maxConcurrent = 2 } = {}) {
   fs.writeFileSync(path.join(f.boxes, 'config.json'), JSON.stringify({
