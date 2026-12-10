@@ -54,7 +54,7 @@ Details: **`references/quota.md`**.
    node "<script-path>" pick-worker <tier>:<depth> --avoid <your-bucket>
    ```
    Depth-capped tiers auto-escalate cleanly (`fallback` field); pass `--strict` to disable.
-3. Prepend `workerBrief` (`references/worker-brief.md`) **verbatim** (`[SWARM ROLE: WORKER]` on line 1), then append goal, files in scope, done-criteria, and a **targeted** verification command.
+3. Prepend `workerBrief` (`references/worker-brief.md`) **verbatim** (`[SWARM ROLE: WORKER]` on line 1), then append goal, files in scope, done-criteria, a time budget, and a **targeted** verification command.
    - `isolation: "shared"` for clean single-track edits / read-only tasks; `"worktree"` for dirty checkouts or risky edits. Pass `target` unchanged to `delegate_task`.
 4. **Outcomes:** `report --model <provider:model> --outcome done|blocked|quota|unavailable`. On quota → re-pick and retry once; on missing `STATUS:` → inspect diff and finish/patch rather than restarting; on technical blocker → bump tier/depth once. Verify diff & test output before replying.
 
