@@ -273,7 +273,8 @@ export function classifyWorker(w, ev, { now = Date.now(), stallMinutes = DEFAULT
 export function parseEta(text) {
   const val = (label) => {
     const v = new RegExp(`\\*\\*${label}:\\*\\*\\s*([^|\\n]+)`, "i").exec(String(text || ""))?.[1].trim().replace(/^`|`$/g, "");
-    return v && !v.startsWith("(") ? v : null;
+    // Template placeholders are one parenthetical ("(Lead: ...)"); "(updated 05:30Z) on main by 06:05Z" is real.
+    return v && !/^\([^)]*\)$/.test(v) && !/^\(Lead\b/i.test(v) ? v : null;
   };
   const eta = val("ETA");
   const criticalPath = val("Critical path");
@@ -324,7 +325,8 @@ export function judgeRun({ workers, landed, lastLandedAt, now = Date.now(), sinc
   const sinceMin = mins(now - sinceMs);
   const name = (w) => `${w.slot} (${w.model}${w.environment && w.environment !== "local" ? ` on ${w.environment}` : ""})`;
   const update = [];
-  if (eta || criticalPath) update.push(`ETA ${eta || "?"}${criticalPath ? `; critical path: ${criticalPath}` : ""}.`);
+  const clip = (x) => (x.length > 300 ? `${x.slice(0, 297)}...` : x);
+  if (eta || criticalPath) update.push(`ETA ${clip(eta || "?")}${criticalPath ? `; critical path: ${clip(criticalPath)}` : ""}.`);
   if (landed.length) {
     const branches = [...new Set(landed.map((c) => c.branch))];
     update.push(`Landed in the last ${sinceMin} min: ${landed.length} commit(s) on ${branches.length} branch(es): ${[...new Set(landed.map((c) => c.subject))].slice(0, 4).map((x) => `"${x}"`).join(", ")}${new Set(landed.map((c) => c.subject)).size > 4 ? ", ..." : ""}.`);

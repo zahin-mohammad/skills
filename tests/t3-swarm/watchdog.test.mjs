@@ -88,6 +88,13 @@ test('ETA: parsed from the ledger line (placeholders ignored) and put first in u
   assert.deepEqual(parseEta('- **Status:** RUNNING\n- **ETA:** 03:30Z (~90 min) | **Critical path:** T5a -> I1 -> gate\n'), { eta: '03:30Z (~90 min)', criticalPath: 'T5a -> I1 -> gate' });
   assert.deepEqual(parseEta('- **ETA:** (Lead: when) | **Critical path:** (Lead: chain)'), {});
   assert.deepEqual(parseEta('no line'), {});
+  // A Lead's free-form line: a parenthetical first, no critical-path label.
+  const live = '- **Status:** RUNNING\n- **ETA:** (updated 05:30Z) #410 + #409 ON MAIN (ca56cbca9). #411 + #412 on main about 06:05Z (was 05:55Z).\n';
+  assert.deepEqual(parseEta(live), { eta: '(updated 05:30Z) #410 + #409 ON MAIN (ca56cbca9). #411 + #412 on main about 06:05Z (was 05:55Z).' });
+  assert.deepEqual(parseEta('- **ETA:** (about 06:05Z)'), {}, 'a lone parenthetical reads as a placeholder');
+  assert.deepEqual(parseEta('- **ETA:** 06:05Z (was 05:55Z) | **Critical path:** (Lead: chain)'), { eta: '06:05Z (was 05:55Z)' });
+  const long = judgeRun({ workers: [], landed: [], lastLandedAt: Date.now(), now: Date.now(), sinceMs: Date.now() - 30 * MIN, eta: 'x'.repeat(500) });
+  assert.ok(long.update[0].length < 320, 'a long ETA is clipped in update');
   const now = Date.now();
   const j = judgeRun({ workers: [], landed: [], lastLandedAt: now - 5 * MIN, now, sinceMs: now - 30 * MIN, eta: '03:30Z', criticalPath: 'T5a' });
   assert.equal(j.update[0], 'ETA 03:30Z; critical path: T5a.');
