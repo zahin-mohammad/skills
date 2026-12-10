@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import net from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -83,4 +84,164 @@ test('viewer resolves models for existing remote workers and picks up execution 
   }
   assert.equal(nodes.get('direct').model, 'executed-model');
   assert.equal(nodes.get('direct').modelSelected, false);
+});
+
+function createMinimalViewerDb(dir) {
+  const dbPath = join(dir, 'state.sqlite');
+  const db = new DatabaseSync(dbPath);
+  db.exec(`
+    CREATE TABLE orchestration_v2_projection_threads (thread_id, title, default_provider, created_at, updated_at, deleted_at, payload_json);
+    CREATE TABLE orchestration_v2_projection_runs (thread_id, ordinal, status, requested_at, completed_at, payload_json);
+    CREATE TABLE orchestration_v2_projection_turn_items (turn_item_id, thread_id, type, status, ordinal, updated_at, payload_json);
+    INSERT INTO orchestration_v2_projection_threads VALUES ('root', 'Coordinator', 'codex', NULL, NULL, NULL, '{"modelSelection":{"model":"thread-default"}}');
+    INSERT INTO orchestration_v2_projection_runs VALUES ('root', 1, 'running', NULL, NULL, '{"modelSelection":{"model":"run-model"}}');
+  `);
+  db.close();
+  return dbPath;
+}
+
+function readProcessEnv(pid) {
+  if (process.platform === 'linux') {
+    return readFileSync(`/proc/${pid}/environ`, 'utf8');
+  }
+  if (process.platform === 'darwin') {
+    return execFileSync('ps', ['eww', '-p', String(pid), '-o', 'command='], { encoding: 'utf8' });
+  }
+  return '';
+}
+
+function isAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function waitForExit(pid, timeoutMs = 4000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (!isAlive(pid)) return true;
+    await delay(50);
+  }
+  return !isAlive(pid);
+}
+
+for (const mode of [
+  { name: 'native detach', extraEnv: {} },
+  { name: 'double-fork fallback', extraEnv: { T3_SWARM_VIZ_NO_LAUNCHCTL: '1', T3_SWARM_VIZ_NO_SYSTEMD: '1' } },
+]) {
+  test(`viewer --detach (${mode.name}) escapes agent env/tree, survives SIGHUP & dropped SSE, and cleans up on SIGTERM`, { skip: !DatabaseSync || process.platform === 'win32', timeout: 15_000 }, async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), 'swarm-viewer-detach-'));
+    const runsDir = join(dir, 'runs');
+    mkdirSync(runsDir, { recursive: true });
+    const runId = '2026-12-10T00-00-00-detach-test-abcd';
+    writeFileSync(join(runsDir, `${runId}.md`), '# Swarm Run\n- **Status:** RUNNING\n');
+    const dbPath = createMinimalViewerDb(dir);
+
+    let pid = null;
+    let launchdLabel = null;
+    t.after(async () => {
+      if (pid && isAlive(pid)) {
+        try { process.kill(pid, 'SIGKILL'); } catch {}
+      }
+      if (launchdLabel && process.platform === 'darwin') {
+        try { execFileSync('launchctl', ['remove', launchdLabel], { stdio: 'ignore' }); } catch {}
+      }
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    const out = execFileSync(process.execPath, [
+      viewer, '--detach', '--db', dbPath, '--root', 'root', '--port', '0', '--interval', '250', '--run', runId,
+    ], {
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        ...mode.extraEnv,
+        T3_SWARM_HOME: dir,
+        T3CODE_THREAD_ID: 'poison-thread-id',
+        T3CODE_DESKTOP_HOST_SCOPE: 'poison-scope',
+        CLAUDECODE: '1',
+        CLAUDE_AGENT_SDK_VERSION: 'poison-sdk',
+        T3_ACP_MCP_ENDPOINT: 'http://127.0.0.1:9999/mcp',
+      },
+    });
+    const started = JSON.parse(out.trim());
+    assert.equal(started.ok, true);
+    assert.ok(started.port > 0);
+    assert.ok(Number.isInteger(started.pid) && started.pid > 0);
+    pid = started.pid;
+
+    const pidFile = join(runsDir, `${runId}.viz.pid`);
+    assert.equal(existsSync(pidFile), true);
+    const pidMeta = JSON.parse(readFileSync(pidFile, 'utf8'));
+    assert.equal(pidMeta.pid, pid);
+    launchdLabel = pidMeta.launchdLabel || null;
+
+    // Detached from caller process tree and free of agent/session env markers
+    const ppid = Number(execFileSync('ps', ['-p', String(pid), '-o', 'ppid='], { encoding: 'utf8' }).trim());
+    assert.equal(ppid, 1);
+    const procEnv = readProcessEnv(pid);
+    for (const leaked of ['T3CODE_THREAD_ID', 'T3CODE_DESKTOP_HOST_SCOPE', 'CLAUDECODE', 'CLAUDE_AGENT_SDK_VERSION', 'T3_ACP_MCP_ENDPOINT']) {
+      assert.equal(procEnv.includes(leaked), false, `viewer env should not contain ${leaked}`);
+    }
+
+    // Survives SIGHUP
+    process.kill(pid, 'SIGHUP');
+    await delay(150);
+    assert.equal(isAlive(pid), true);
+
+    // Survives an SSE client abruptly resetting its TCP socket
+    await new Promise((resolve, reject) => {
+      const sock = net.connect(started.port, '127.0.0.1', () => {
+        sock.write('GET /v2/events HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n');
+      });
+      sock.once('data', () => {
+        sock.resetAndDestroy();
+        resolve();
+      });
+      sock.once('error', reject);
+    });
+    await delay(400);
+    assert.equal(isAlive(pid), true);
+
+    const res = await fetch(`${started.url}/v2/state`, { signal: AbortSignal.timeout(2_000) });
+    assert.equal(res.ok, true);
+    const body = await res.json();
+    assert.equal(body.meta.root, 'root');
+
+    // Clean SIGTERM shutdown removes pidfile, logs stop reason, and removes launchd label
+    process.kill(pid, 'SIGTERM');
+    assert.equal(await waitForExit(pid), true);
+    assert.equal(existsSync(pidFile), false);
+    assert.match(readFileSync(started.log, 'utf8'), /stopping \(SIGTERM\)/);
+    if (launchdLabel && process.platform === 'darwin') {
+      await delay(200);
+      const list = execFileSync('launchctl', ['list'], { encoding: 'utf8' });
+      assert.equal(list.includes(launchdLabel), false, `launchd label ${launchdLabel} should be removed on shutdown`);
+      launchdLabel = null;
+    }
+  });
+}
+
+test('viewer --detach fails fast on invalid DB path without hanging', { skip: !DatabaseSync || process.platform === 'win32', timeout: 10_000 }, () => {
+  const dir = mkdtempSync(join(tmpdir(), 'swarm-viewer-bad-db-'));
+  try {
+    const startMs = Date.now();
+    let result;
+    try {
+      execFileSync(process.execPath, [
+        viewer, '--detach', '--db', join(dir, 'missing.sqlite'), '--root', 'root', '--port', '0',
+      ], { encoding: 'utf8', env: { ...process.env, T3_SWARM_HOME: dir } });
+      assert.fail('expected non-zero exit');
+    } catch (err) {
+      result = JSON.parse(String(err.stdout).trim());
+    }
+    assert.equal(result.ok, false);
+    assert.match(result.output, /swarm-viz: fatal:/);
+    assert.ok(Date.now() - startMs < 5_000, 'should fail fast instead of waiting 20s');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

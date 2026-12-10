@@ -25,7 +25,7 @@ import http from "node:http";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 // node:sqlite prints an ExperimentalWarning on some Node versions; keep stdout clean.
@@ -45,47 +45,160 @@ if (argv.includes("--help") || argv.includes("-h")) {
   process.exit(0);
 }
 const DB_PATH = arg("db", path.join(os.homedir(), ".t3/userdata/statev2.sqlite"));
-const SWARM_HOME = process.env.T3_SWARM_HOME || path.join(os.homedir(), ".t3/swarm"); // same override as swarm.mjs
+const SWARM_HOME = arg("swarm-home", process.env.T3_SWARM_HOME || path.join(os.homedir(), ".t3/swarm")); // same override as swarm.mjs
 const RUNS_DIR = path.join(SWARM_HOME, "runs");
 const ARCHIVE_DIR = path.join(SWARM_HOME, "archive");
 const FIRST_PORT = Number(arg("port", "4777"));
 const INTERVAL = Math.max(250, Number(arg("interval", "1000")));
 const RUN = arg("run", null);
+const LAUNCHD_LABEL = arg("launchd-label", null);
 const SERVER_ID = `${process.pid}-${Date.now()}`;
 const PID_FILE = RUN ? path.join(RUNS_DIR, `${path.basename(RUN)}.viz.pid`) : null;
 let ROOT = arg("root", null);
 
-// --detach: run this same command in the background (its output to a log), wait until it listens, report.
-// An agent's shell may not keep a background job alive past its turn; a detached process outlives it.
+const SAFE_ENV_EXACT = new Set([
+  "HOME", "USER", "LOGNAME", "PATH", "SHELL", "TMPDIR", "TEMP", "TMP",
+  "TZ", "LANG", "T3_SWARM_HOME", "NODE_OPTIONS", "NODE_EXTRA_CA_CERTS",
+  "USERPROFILE", "APPDATA", "LOCALAPPDATA", "SYSTEMROOT", "SystemRoot", "COMSPEC", "PATHEXT",
+]);
+function cleanDetachEnv() {
+  const env = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (v === undefined) continue;
+    if (SAFE_ENV_EXACT.has(k) || k.startsWith("LC_") || k.startsWith("XDG_")) env[k] = v;
+  }
+  return env;
+}
+function normalizeDetachArgs(args) {
+  const out = [];
+  let hasSwarmHome = false;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === "--detach") continue;
+    if ((a === "--db" || a === "--swarm-home") && args[i + 1]) {
+      if (a === "--swarm-home") hasSwarmHome = true;
+      out.push(a, path.resolve(args[++i]));
+      continue;
+    }
+    out.push(a);
+  }
+  if (!hasSwarmHome && process.env.T3_SWARM_HOME) {
+    out.push("--swarm-home", path.resolve(process.env.T3_SWARM_HOME));
+  }
+  return out;
+}
+function launchDetached(scriptPath, childArgs, logPath) {
+  // 1. macOS: submit to launchd so the viewer is born under PID 1 with a clean user-session env,
+  //    completely outside the agent session's process tree and environment markers.
+  if (process.platform === "darwin" && !process.env.T3_SWARM_VIZ_NO_LAUNCHCTL) {
+    const label = `com.t3-swarm.viz.${process.pid}.${Date.now()}`;
+    const res = spawnSync("launchctl", [
+      "submit", "-l", label, "-o", logPath, "-e", logPath, "--",
+      process.execPath, scriptPath, ...childArgs, "--launchd-label", label,
+    ], { stdio: "ignore" });
+    if (!res.error && res.status === 0) return { mode: "launchd", label };
+  }
+  const env = cleanDetachEnv();
+  // 2. Linux: transient systemd user unit (auto-collected on exit, outside agent tree, clean env).
+  if (process.platform === "linux" && !process.env.T3_SWARM_VIZ_NO_SYSTEMD) {
+    const unit = `t3-swarm-viz-${process.pid}-${Date.now()}`;
+    const res = spawnSync("systemd-run", [
+      "--user", "--quiet", "--collect", "--unit", unit,
+      "--property", `StandardOutput=append:${logPath}`,
+      "--property", `StandardError=append:${logPath}`,
+      "--", process.execPath, scriptPath, ...childArgs,
+    ], { stdio: "ignore", env });
+    if (!res.error && res.status === 0) return { mode: "systemd", unit };
+  }
+  // 3. Fallback: double-fork on POSIX (reparents to PID 1 immediately) with sanitized env.
+  if (process.platform !== "win32") {
+    const helper = `
+      const fs = require("node:fs");
+      const { spawn } = require("node:child_process");
+      const [execPath, logPath, ...args] = JSON.parse(process.argv[1]);
+      const fd = fs.openSync(logPath, "a");
+      const c = spawn(execPath, args, { detached: true, stdio: ["ignore", fd, fd] });
+      c.unref();
+      fs.closeSync(fd);
+    `;
+    const res = spawnSync(process.execPath, ["-e", helper, JSON.stringify([process.execPath, logPath, scriptPath, ...childArgs])], {
+      stdio: "ignore",
+      env,
+    });
+    if (!res.error && res.status === 0) return { mode: "double-fork" };
+  }
+  const fd = fs.openSync(logPath, "a");
+  try {
+    const child = spawn(process.execPath, [scriptPath, ...childArgs], {
+      detached: true,
+      stdio: ["ignore", fd, fd],
+      env,
+      windowsHide: true,
+    });
+    child.unref();
+    return { mode: "spawn", child };
+  } finally {
+    try { fs.closeSync(fd); } catch {}
+  }
+}
+
+// --detach: start the viewer outside the agent session (launchd/systemd/double-fork + clean env),
+// wait until it listens, report {"ok","url","port","pid","log"}, and return.
 if (argv.includes("--detach")) {
-  const logPath = RUN ? path.join(RUNS_DIR, `${path.basename(RUN)}.viz.log`) : path.join(os.tmpdir(), `swarm-viz-${Date.now()}.log`);
+  const logPath = path.resolve(RUN ? path.join(RUNS_DIR, `${path.basename(RUN)}.viz.log`) : path.join(os.tmpdir(), `swarm-viz-${Date.now()}.log`));
   fs.mkdirSync(path.dirname(logPath), { recursive: true });
-  const fd = fs.openSync(logPath, "w");
-  const child = spawn(process.execPath, [fileURLToPath(import.meta.url), ...argv.filter((a) => a !== "--detach")], { detached: true, stdio: ["ignore", fd, fd] });
-  child.unref();
+  fs.writeFileSync(logPath, "");
+  const scriptPath = path.resolve(fileURLToPath(import.meta.url));
+  const childArgs = normalizeDetachArgs(argv);
+  const launched = launchDetached(scriptPath, childArgs, logPath);
   const deadline = Date.now() + 20_000;
-  while (Date.now() < deadline && child.exitCode === null) {
-    const m = /swarm-viz: (http:\/\/\S+)/.exec(fs.readFileSync(logPath, "utf8"));
+  while (Date.now() < deadline && (!launched.child || launched.child.exitCode === null)) {
+    const logText = fs.readFileSync(logPath, "utf8");
+    const m = /swarm-viz: (http:\/\/\S+)(?:\s+pid=(\d+))?/.exec(logText);
     if (m) {
       const port = Number(new URL(m[1]).port);
+      let pid = m[2] ? Number(m[2]) : launched.child?.pid ?? null;
+      if (!pid && PID_FILE) {
+        try { pid = JSON.parse(fs.readFileSync(PID_FILE, "utf8")).pid ?? null; } catch {}
+      }
       console.log(JSON.stringify({
         ok: true,
         url: m[1],
         port,
-        pid: child.pid,
+        pid,
         log: logPath,
         next: `Open in a T3 preview tab with preview_open({ target: { kind: "environment-port", port: ${port} } }) (leave it open for the user; skip if unavailable) and always show ${m[1]} to the user in your reply.`,
       }));
       process.exit(0);
     }
+    if (logText.includes("swarm-viz: fatal:")) break;
     await new Promise((r) => setTimeout(r, 150));
+  }
+  if (launched.label) {
+    try { spawnSync("launchctl", ["remove", launched.label], { stdio: "ignore" }); } catch {}
   }
   console.log(JSON.stringify({ ok: false, error: "The viewer did not start.", log: logPath, output: fs.readFileSync(logPath, "utf8").slice(-800) }));
   process.exit(1);
 }
 
+function removeLaunchdLabel() {
+  if (!LAUNCHD_LABEL) return;
+  try { spawn("launchctl", ["remove", LAUNCHD_LABEL], { detached: true, stdio: "ignore" }).unref(); } catch {}
+}
+function fatalExit(msg) {
+  console.error(`swarm-viz: fatal: ${msg}`);
+  removeLaunchdLabel();
+  process.exit(1);
+}
+
 // ---------------------------------------------------------------- T3 adapter (all schema knowledge lives here)
-const db = new DatabaseSync(DB_PATH, { readOnly: true });
+let db;
+try {
+  db = new DatabaseSync(DB_PATH, { readOnly: true });
+  try { db.exec("PRAGMA busy_timeout = 2000;"); } catch {}
+} catch (err) {
+  fatalExit(String(err?.message || err));
+}
 const ROOT_EXPR = `CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.lineage.rootThreadId') END`;
 
 const q = {
@@ -682,10 +795,14 @@ const v2Init = () => ({ meta: meta(), nodes: [...nodes.values()].map(liteNode), 
 // ---------------------------------------------------------------- server
 const clients = new Set();   // v1 page (full snapshots)
 const v2clients = new Set(); // v2 page (diffs)
+function safeWrite(set, res, chunk) {
+  if (res.writableEnded || res.destroyed) { set.delete(res); return false; }
+  try { res.write(chunk); return true; } catch { set.delete(res); return false; }
+}
 function broadcast(set, type, data) {
   if (!set.size) return;
   const msg = `event: ${type}\ndata: ${JSON.stringify(data)}\n\n`;
-  for (const res of set) res.write(msg);
+  for (const res of [...set]) safeWrite(set, res, msg);
 }
 
 let runCheckedAt = 0;
@@ -693,7 +810,7 @@ function loop() {
   // finish archives the run's ledger (and stops this viewer); exit on our own if that signal was missed
   if (RUN && Date.now() - runCheckedAt > 10_000) {
     runCheckedAt = Date.now();
-    if (!fs.existsSync(path.join(RUNS_DIR, `${path.basename(RUN)}.md`))) shutdown();
+    if (!fs.existsSync(path.join(RUNS_DIR, `${path.basename(RUN)}.md`))) shutdown("ledger-archived");
   }
   let fresh = [];
   try {
@@ -710,25 +827,28 @@ function loop() {
 const sse = (res) => res.writeHead(200, {
   "Content-Type": "text/event-stream", "Cache-Control": "no-cache, no-transform", Connection: "keep-alive", "X-Accel-Buffering": "no",
 });
+function registerSse(set, req, res, initPayload) {
+  const drop = () => set.delete(res);
+  req.on("close", drop);
+  res.on("close", drop);
+  res.on("error", drop);
+  sse(res);
+  if (!safeWrite(set, res, `retry: 2000\n\n`)) return;
+  if (!safeWrite(set, res, `event: init\ndata: ${JSON.stringify(initPayload)}\n\n`)) return;
+  set.add(res);
+}
 
 const server = http.createServer((req, res) => {
-  const url = new URL(req.url, "http://x");
+  res.on("error", () => {});
+  let url;
+  try { url = new URL(req.url || "/", "http://x"); }
+  catch { res.writeHead(400).end("bad request"); return; }
   if (url.pathname === "/events") {
-    res.writeHead(200, {
-      "Content-Type": "text/event-stream", "Cache-Control": "no-cache, no-transform", Connection: "keep-alive", "X-Accel-Buffering": "no",
-    });
-    res.write(`retry: 2000\n\n`);
-    res.write(`event: init\ndata: ${JSON.stringify({ snapshot: snapshot(), events })}\n\n`);
-    clients.add(res);
-    req.on("close", () => clients.delete(res));
+    registerSse(clients, req, res, { snapshot: snapshot(), events });
     return;
   }
   if (url.pathname === "/v2/events") {
-    sse(res);
-    res.write(`retry: 2000\n\n`);
-    res.write(`event: init\ndata: ${JSON.stringify(v2Init())}\n\n`);
-    v2clients.add(res);
-    req.on("close", () => v2clients.delete(res));
+    registerSse(v2clients, req, res, v2Init());
     return;
   }
   if (url.pathname === "/v2/state") { // polling fallback: full summaries + events since a seq
@@ -758,7 +878,11 @@ const server = http.createServer((req, res) => {
   }
   res.writeHead(404).end("not found");
 });
-setInterval(() => { for (const res of [...clients, ...v2clients]) res.write(`: hb\n\n`); }, 15000);
+server.on("clientError", (_err, socket) => { try { socket.destroy(); } catch {} });
+setInterval(() => {
+  for (const res of [...clients]) safeWrite(clients, res, `: hb\n\n`);
+  for (const res of [...v2clients]) safeWrite(v2clients, res, `: hb\n\n`);
+}, 15000);
 
 // first tick before listening so the page opens with history; history is read thread by
 // thread, so put it in time order once (later ticks arrive in order)
@@ -774,22 +898,30 @@ server.on("error", (err) => {
       return server.listen(0, "127.0.0.1");
     }
   }
-  console.error(`swarm-viz: ${err.message}`);
-  process.exit(1);
+  fatalExit(err.message);
 });
 server.on("listening", () => {
   const boundPort = server.address().port;
   const url = `http://127.0.0.1:${boundPort}`;
   if (PID_FILE) {
-    try { fs.writeFileSync(PID_FILE, JSON.stringify({ pid: process.pid, port: boundPort, url, root: ROOT }) + "\n"); } catch {}
+    try {
+      fs.writeFileSync(PID_FILE, JSON.stringify({
+        pid: process.pid, port: boundPort, url, root: ROOT,
+        ...(LAUNCHD_LABEL ? { launchdLabel: LAUNCHD_LABEL } : {}),
+      }) + "\n");
+    } catch {}
   }
-  console.log(`swarm-viz: ${url}  root=${ROOT}  nodes=${nodes.size}  events=${events.length}`);
+  console.log(`swarm-viz: ${url}  pid=${process.pid}  root=${ROOT}  nodes=${nodes.size}  events=${events.length}`);
 });
 server.listen(port, "127.0.0.1");
 let shuttingDown = false;
-function shutdown() {
+function shutdown(reason = "signal") {
   if (shuttingDown) return;
   shuttingDown = true;
+  console.log(`swarm-viz: stopping (${reason})`);
+  try {
+    if (PID_FILE && JSON.parse(fs.readFileSync(PID_FILE, "utf8")).pid === process.pid) fs.unlinkSync(PID_FILE);
+  } catch {}
   try {
     ledgerReadAt = 0;
     const fresh = tick();
@@ -809,13 +941,14 @@ function shutdown() {
   clients.clear(); v2clients.clear();
   try { server.close(); } catch {}
   try { db.close(); } catch {}
-  try {
-    if (PID_FILE && JSON.parse(fs.readFileSync(PID_FILE, "utf8")).pid === process.pid) fs.unlinkSync(PID_FILE);
-  } catch {}
-  setTimeout(() => process.exit(0), 120).unref();
+  setTimeout(() => {
+    removeLaunchdLabel();
+    process.exit(0);
+  }, 120).unref();
 }
-process.on("SIGINT", shutdown);
-process.on("SIGTERM", shutdown);
+process.on("SIGHUP", () => {});
+process.on("SIGINT", () => shutdown("SIGINT"));
+process.on("SIGTERM", () => shutdown("SIGTERM"));
 
 // ---------------------------------------------------------------- page
 // The page lives next to this script and is read on every request, so it can change

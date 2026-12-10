@@ -1062,15 +1062,20 @@ function stopViewer(runId) {
   const pidFile = path.join(RUNS_DIR, `${runId}.viz.pid`);
   if (!fs.existsSync(pidFile)) return null;
   let stopped = false;
+  let launchdLabel = null;
   try {
-    const { pid } = JSON.parse(fs.readFileSync(pidFile, "utf8"));
-    const cmdline = execFileSync("ps", ["-p", String(pid), "-o", "command="], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+    const meta = JSON.parse(fs.readFileSync(pidFile, "utf8"));
+    launchdLabel = meta?.launchdLabel || null;
+    const cmdline = execFileSync("ps", ["-p", String(meta.pid), "-o", "command="], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
     if (cmdline.includes("swarm-viz.mjs")) {
-      process.kill(pid, "SIGTERM");
+      process.kill(meta.pid, "SIGTERM");
       stopped = true;
     }
   } catch {
     // already gone
+  }
+  if (!stopped && launchdLabel && process.platform === "darwin") {
+    try { execFileSync("launchctl", ["remove", launchdLabel], { stdio: "ignore" }); } catch {}
   }
   try { fs.unlinkSync(pidFile); } catch {}
   return stopped;
