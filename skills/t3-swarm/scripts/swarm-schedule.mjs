@@ -161,14 +161,16 @@ export function buildStatusPrompt({ runId = null, statePath = null, leads = [], 
     const leadList = leads.map((l) => (l.stream ? `${l.stream}=\`${l.threadId}\`` : `\`${l.threadId}\``)).join(", ");
     lines.push(`- Active Lead thread(s): ${leadList}`);
   }
-  const watch = `node "${scriptPath || "<swarm.mjs>"}" watchdog --run ${runId || "<runId>"} --since ${minutes}m${configPath ? ` --config "${configPath}"` : ""}`;
+  const watch = `node "${scriptPath || "<swarm.mjs>"}" watchdog --run ${runId || "<runId>"} --since ${minutes}m --tick${configPath ? ` --config "${configPath}"` : ""}`;
   lines.push(
-    "On this tick (judge progress by output: the ledger changes only when a worker returns, so a quiet ledger can hide a dead worker):",
-    `1. Run \`${watch}\` (one call: it fetches the run's branches and reads the workers' worktrees and box jobs). Don't read the ledger or any worker thread yourself.`,
-    "2. Finished: if its `ledgerStatus` is `COMPLETE` or `ESCALATE` (or the ledger is archived), `t3_thread_read` the Lead (`view: \"messages\"`, `limit: 3`), call `delete_scheduled_task`, and handle the outcome normally.",
-    "3. Post every tick: 2-4 lines from its `update` (what landed since the last tick, what is running, what is stalled) and the elapsed time. Never post \"no change\" or \"still running\" alone.",
-    "4. `verdict: \"STALLED\"`: say STALLED first. `t3_thread_read` the Lead (`view: \"activity\"`, `limit: 5`). If it is `cancelled`, `interrupted`, missing, or `failed` with no active workers, call `delete_scheduled_task`, report the stopped state once, and do not revive a user-cancelled run. Otherwise, with a `prod`, send it to the Lead in one `t3_thread_send` (`mode: \"auto\"`), once per stall (not again while the same workers stay stalled; if they still are on the next tick, tell the user what is stuck and what you suggest). With `leadCheck` instead (no worker in flight), prod only if the Lead has made no tool call for 20 min: \"Watchdog: nothing has landed for <n> min and no worker is running. Continue the run, or say what blocks it.\" If `leadWatchdog.armed` is false while workers are in flight, add: \"Arm your watchdog: watchdog arm --run <runId>.\"",
-    "5. Never `t3_thread_read` a worker thread: reading a child's final result marks it delivered before the Lead gets it."
+    "Keep this tick cheap: one script call, no other reads unless a step below says so. The Lead's own watchdog acts on workers; this is its backstop.",
+    `1. Run \`${watch}\`. Don't read the ledger or any worker thread.`,
+    "2. `post: false`: end the turn without writing anything.",
+    "3. Finished (`ledgerStatus` `COMPLETE`/`ESCALATE`, or `verdict` `FINISHED`): `t3_thread_read` the Lead (`view: \"messages\"`, `limit: 3`), call `delete_scheduled_task`, and handle the outcome normally.",
+    "4. Otherwise post 2-4 lines from `update`: the ETA and critical-path line first (or \"No ETA in the ledger\" if absent), then what is slow or stalled, then what landed, and the elapsed time.",
+    "5. `verdict: \"STALLED\"`: `t3_thread_read` the Lead (`view: \"activity\"`, `limit: 5`). If it is `cancelled`, `interrupted`, missing, or `failed` with no active workers, call `delete_scheduled_task`, report the stopped state once, and do not revive a user-cancelled run. Send the Lead its `prod` in one `t3_thread_send` (`mode: \"auto\"`) only when `leadWatchdog.armed` is false or the same workers are in `repeat` (the Lead's watchdog didn't act); add \"Arm your watchdog: watchdog arm --run <runId>.\" if it is unarmed. Prod once per stall: if they are still in `repeat` after your prod, tell the user what is stuck and what you suggest instead. With `leadCheck` (no worker in flight), prod only if the Lead has made no tool call for 20 min: \"Watchdog: nothing has landed for <n> min and no worker is running. Continue the run, or say what blocks it.\"",
+    "6. `SLOW` workers: report them; send `slowProd` to the Lead only if they are in `repeat`.",
+    "7. Never `t3_thread_read` a worker thread: reading a child's final result marks it delivered before the Lead gets it."
   );
   return lines.join("\n");
 }

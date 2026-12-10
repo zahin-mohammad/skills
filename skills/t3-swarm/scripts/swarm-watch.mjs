@@ -21,6 +21,7 @@ import { withLockSync } from "./swarm-lock.mjs";
 
 export const DEFAULT_STALL_MINUTES = 20;
 export const DEFAULT_LAND_STALL_MINUTES = 45;
+export const DEFAULT_SLOW_MINUTES = 45;
 export const DEFAULT_SINCE_MINUTES = 30;
 export const DEFAULT_WATCHDOG_EVERY_MS = 15 * 60_000;
 const SHELLS = new Set(["bash", "sh", "zsh", "dash", "fish", "login", "sshd", "tmux", "screen", "sudo"]);
@@ -248,21 +249,51 @@ const mins = (ms) => Math.max(0, Math.round(ms / 60_000));
 /**
  * One worker's state from its evidence.
  *   active     a live job, or a commit / file change within stallMinutes
+ *   slow       an edit worker with a live job but no commit for slowMinutes (long test or balance runs must
+ *              still commit WIP; file writes don't count, since those runs write files all the time)
  *   stalled    quiet for stallMinutes with a readable worktree (local or box probe) and no live job
  *   unverified quiet for stallMinutes, but only origin is readable: read its thread's activity to decide
  */
-export function classifyWorker(w, ev, { now = Date.now(), stallMinutes = DEFAULT_STALL_MINUTES } = {}) {
+export function classifyWorker(w, ev, { now = Date.now(), stallMinutes = DEFAULT_STALL_MINUTES, slowMinutes = DEFAULT_SLOW_MINUTES } = {}) {
   const startedAt = Date.parse(w.dispatchedAt || w.pickedAt || "") || now;
   const times = [startedAt, ev.commitAt, ev.lastChangeAt, ev.headAt].filter((x) => Number.isFinite(x));
   const lastProgressAt = Math.max(...times);
   const quietMinutes = mins(now - lastProgressAt);
+  const commitQuiet = mins(now - Math.max(...[startedAt, ev.commitAt, ev.headAt].filter((x) => Number.isFinite(x))));
   const jobs = ev.jobs || [];
   let state;
-  if (jobs.length) state = "active";
+  if (jobs.length) state = !w.readOnly && commitQuiet >= slowMinutes ? "slow" : "active";
   else if (quietMinutes < stallMinutes) state = "active";
   else if (ev.worktreeReadable) state = "stalled";
   else state = "unverified";
-  return { state, quietMinutes, lastProgressAt: new Date(lastProgressAt).toISOString(), ...(jobs.length ? { jobs } : {}) };
+  return { state, quietMinutes, ...(state === "slow" ? { noCommitMinutes: commitQuiet } : {}), lastProgressAt: new Date(lastProgressAt).toISOString(), ...(jobs.length ? { jobs } : {}) };
+}
+
+/** The Lead's `- **ETA:** <when> | **Critical path:** <chain>` ledger line; placeholders read as absent. */
+export function parseEta(text) {
+  const val = (label) => {
+    const v = new RegExp(`\\*\\*${label}:\\*\\*\\s*([^|\\n]+)`, "i").exec(String(text || ""))?.[1].trim().replace(/^`|`$/g, "");
+    return v && !v.startsWith("(") ? v : null;
+  };
+  const eta = val("ETA");
+  const criticalPath = val("Critical path");
+  return { ...(eta ? { eta } : {}), ...(criticalPath ? { criticalPath } : {}) };
+}
+
+/**
+ * The Coordinator's quiet tick: post only when the ETA or critical path moved, a worker is slow or stalled,
+ * or the run finished. `last` is the previous tick's saved state (null on the first tick, which posts).
+ */
+export function tickDecision(res, last) {
+  const state = { eta: res.eta || null, criticalPath: res.criticalPath || null, slow: res.slow || [], stalled: [...(res.stalled || []), ...(res.unverifiedLong || [])], at: res.at || new Date().toISOString() };
+  const reasons = [];
+  if (["COMPLETE", "ESCALATE", "ARCHIVED"].includes(res.ledgerStatus) || res.verdict === "FINISHED") reasons.push("finished");
+  if (!last) reasons.push("first tick");
+  else if (state.eta !== last.eta || state.criticalPath !== last.criticalPath) reasons.push("ETA moved");
+  if (state.slow.length) reasons.push("slow");
+  if (res.verdict === "STALLED") reasons.push("stalled");
+  const repeat = last ? state.stalled.filter((s) => (last.stalled || []).includes(s)).concat(state.slow.filter((s) => (last.slow || []).includes(s))) : [];
+  return { post: reasons.length > 0, postReasons: reasons, ...(repeat.length ? { repeat } : {}), state };
 }
 
 /**
@@ -272,9 +303,10 @@ export function classifyWorker(w, ev, { now = Date.now(), stallMinutes = DEFAULT
  *   IDLE      no worker in flight and the run's branches moved within landStallMinutes (the Lead is integrating)
  *   STALLED   a worker is stalled, or nothing landed for landStallMinutes and nothing is provably active
  */
-export function judgeRun({ workers, landed, lastLandedAt, now = Date.now(), sinceMs, landStallMinutes = DEFAULT_LAND_STALL_MINUTES, stallMinutes = DEFAULT_STALL_MINUTES }) {
+export function judgeRun({ workers, landed, lastLandedAt, now = Date.now(), sinceMs, landStallMinutes = DEFAULT_LAND_STALL_MINUTES, stallMinutes = DEFAULT_STALL_MINUTES, eta = null, criticalPath = null }) {
   const by = (s) => workers.filter((w) => w.state === s);
   const active = by("active");
+  const slow = by("slow");
   const stalled = by("stalled");
   const unverified = by("unverified");
   const sinceLanding = lastLandedAt ? mins(now - lastLandedAt) : null;
@@ -283,6 +315,7 @@ export function judgeRun({ workers, landed, lastLandedAt, now = Date.now(), sinc
   const longQuiet = unverified.filter((w) => w.quietMinutes >= landStallMinutes);
   let verdict;
   if (stalled.length || longQuiet.length) verdict = "STALLED";
+  else if (slow.length) verdict = "SLOW";
   else if (landed.length) verdict = "PROGRESS";
   else if (active.length) verdict = "WORKING";
   else if (landQuiet) verdict = "STALLED";
@@ -291,6 +324,7 @@ export function judgeRun({ workers, landed, lastLandedAt, now = Date.now(), sinc
   const sinceMin = mins(now - sinceMs);
   const name = (w) => `${w.slot} (${w.model}${w.environment && w.environment !== "local" ? ` on ${w.environment}` : ""})`;
   const update = [];
+  if (eta || criticalPath) update.push(`ETA ${eta || "?"}${criticalPath ? `; critical path: ${criticalPath}` : ""}.`);
   if (landed.length) {
     const branches = [...new Set(landed.map((c) => c.branch))];
     update.push(`Landed in the last ${sinceMin} min: ${landed.length} commit(s) on ${branches.length} branch(es): ${[...new Set(landed.map((c) => c.subject))].slice(0, 4).map((x) => `"${x}"`).join(", ")}${new Set(landed.map((c) => c.subject)).size > 4 ? ", ..." : ""}.`);
@@ -298,6 +332,7 @@ export function judgeRun({ workers, landed, lastLandedAt, now = Date.now(), sinc
     update.push(`Nothing landed in the last ${sinceMin} min${sinceLanding !== null ? ` (last commit ${sinceLanding} min ago)` : ""}.`);
   }
   if (active.length) update.push(`Working: ${active.map((w) => `${name(w)}${w.jobs?.length ? ` running ${w.jobs.slice(0, 3).join(", ")}` : `, last change ${w.quietMinutes} min ago`}`).join("; ")}.`);
+  if (slow.length) update.push(`SLOW: ${slow.map((w) => `${name(w)} no commit for ${w.noCommitMinutes ?? w.quietMinutes} min${w.jobs?.length ? ` while running ${w.jobs.slice(0, 3).join(", ")}` : ""}`).join("; ")}.`);
   if (stalled.length) update.push(`STALLED: ${stalled.map((w) => `${name(w)} quiet ${w.quietMinutes} min, no live job`).join("; ")}.`);
   if (unverified.length) update.push(`Unverified (no commit or readable change for ${stallMinutes}+ min): ${unverified.map((w) => `${name(w)} ${w.quietMinutes} min`).join("; ")}.`);
   if (!workers.length) update.push("No worker in flight.");
@@ -311,7 +346,11 @@ export function judgeRun({ workers, landed, lastLandedAt, now = Date.now(), sinc
     ? `Watchdog: ${suspects.map((w) => `worker ${name(w)}${w.thread ? ` [thread ${w.thread}]` : ""} has been quiet ${w.quietMinutes} min`).join("; ")}. Read each quiet worker's thread (t3_thread_read, view "activity", limit 5). No tool call in ${stallMinutes} min means it is stuck: task_cancel it, salvage its branch (it pushes WIP), report it blocked with --slot, and re-dispatch a finishing pass. Then fill any free wave slot. Reply here in one line with what you did.`
     : null;
   const leadCheck = verdict === "STALLED" && !suspects.length;
-  return { verdict, update, ...(prod ? { prod } : {}), ...(leadCheck ? { leadCheck: true } : {}), counts: { active: active.length, stalled: stalled.length, unverified: unverified.length, landed: landed.length }, ...(sinceLanding !== null ? { minutesSinceLastLanding: sinceLanding } : {}) };
+  // Slow workers are alive: steer them to commit (or split the task), never cancel them.
+  const slowProd = slow.length
+    ? `Watchdog: ${slow.map((w) => `worker ${name(w)}${w.thread ? ` [thread ${w.thread}]` : ""} has made no commit for ${w.noCommitMinutes ?? w.quietMinutes} min`).join("; ")}. t3_thread_send each one (mode "auto"): commit and push WIP now, run long jobs in chunks of 25 min or less, and return BLOCKED with what is left if past its time budget. If it is on the critical path, consider splitting it. Update the ledger's ETA line.`
+    : null;
+  return { verdict, update, ...(prod ? { prod } : {}), ...(slowProd ? { slowProd } : {}), ...(leadCheck ? { leadCheck: true } : {}), counts: { active: active.length, slow: slow.length, stalled: stalled.length, unverified: unverified.length, landed: landed.length }, ...(sinceLanding !== null ? { minutesSinceLastLanding: sinceLanding } : {}), ...(longQuiet.length ? { unverifiedLong: longQuiet.map((w) => w.slot) } : {}) };
 }
 
 /** The prompt of the Lead's own 15-minute self-wake (bound to the Lead's thread). */
@@ -321,7 +360,8 @@ export function buildWatchdogPrompt({ runId, scriptPath, configPath = null }) {
     `Lead watchdog tick for t3-swarm run \`${runId}\` (you are this run's Lead; [SWARM ROLE: LEAD]).`,
     `1. Run \`node "${scriptPath}" watchdog --run ${runId}${cfg}\`.`,
     "2. For each worker under `stalled` or `unverified`: `t3_thread_read` its thread (`view: \"activity\"`, `limit: 5`). No tool call in the last 20 min means it is stuck: `task_cancel` it, salvage its branch (`git fetch origin`; it pushes WIP), `report --outcome blocked --slot <slot>`, and re-dispatch a finishing pass from its last commit. Never read a thread whose worker already returned.",
-    "3. Read the ledger. Reconcile returned workers, refill free slots with ready tasks, and act on any goal criterion you can move forward while others run.",
-    "4. Continue from the next unmet criterion if the run is idle and has an available next step. Finish only after verifying the Completion Checklist and running `goal-check` as your brief says. If waiting on active workers, end silently without a `STATUS:` line.",
+    "3. For each worker under `slow` (a live job but no commit for 45+ min), do what `slowProd` says. Never cancel a slow worker.",
+    "4. Read the ledger. Reconcile returned workers, refill free slots with ready tasks (critical path first), update the `**ETA:**` line, and act on any goal criterion you can move forward while others run.",
+    "5. Continue from the next unmet criterion if the run is idle and has an available next step. Finish only after verifying the Completion Checklist and running `goal-check` as your brief says. If waiting on active workers, end silently without a `STATUS:` line.",
   ].join("\n");
 }

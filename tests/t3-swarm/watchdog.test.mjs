@@ -5,7 +5,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { completeLedger, fixture, initRun } from './helpers.mjs';
 import { buildStatusPrompt } from '../../skills/t3-swarm/scripts/swarm-schedule.mjs';
-import { classifyWorker, judgeRun, parseBoxProbe, ledgerRowsBySlot, routerWorkerBranch } from '../../skills/t3-swarm/scripts/swarm-watch.mjs';
+import { classifyWorker, judgeRun, parseBoxProbe, ledgerRowsBySlot, routerWorkerBranch, parseEta, tickDecision } from '../../skills/t3-swarm/scripts/swarm-watch.mjs';
 
 const MIN = 60_000;
 const ago = (m) => new Date(Date.now() - m * MIN).toISOString();
@@ -46,12 +46,70 @@ test('classifyWorker: live job or recent change is active; quiet with a readable
   const now = Date.now();
   const w = { dispatchedAt: ago(60) };
   assert.equal(classifyWorker(w, { commitAt: now - 5 * MIN }, { now }).state, 'active');
-  assert.equal(classifyWorker(w, { jobs: ['godot'], worktreeReadable: true }, { now }).state, 'active');
+  assert.equal(classifyWorker(w, { jobs: ['godot'], commitAt: now - 10 * MIN, worktreeReadable: true }, { now }).state, 'active');
   const quiet = classifyWorker(w, { lastChangeAt: now - 40 * MIN, worktreeReadable: true }, { now });
   assert.equal(quiet.state, 'stalled');
   assert.equal(quiet.quietMinutes, 40);
   assert.equal(classifyWorker(w, {}, { now }).state, 'unverified');
   assert.equal(classifyWorker({ dispatchedAt: ago(5) }, {}, { now }).state, 'active', 'a fresh dispatch is not judged yet');
+});
+
+test('classifyWorker: a live job with no commit for 45+ min is slow, even while it writes files', () => {
+  const now = Date.now();
+  const w = { dispatchedAt: ago(66) };
+  const slow = classifyWorker(w, { jobs: ['godot', 'python3'], lastChangeAt: now - 1 * MIN, worktreeReadable: true }, { now });
+  assert.equal(slow.state, 'slow');
+  assert.equal(slow.noCommitMinutes, 66);
+  assert.equal(classifyWorker(w, { jobs: ['godot'], commitAt: now - 50 * MIN }, { now }).state, 'slow');
+  assert.equal(classifyWorker(w, { jobs: ['godot'], commitAt: now - 50 * MIN }, { now, slowMinutes: 60 }).state, 'active', 'slowMinutes is configurable');
+  assert.equal(classifyWorker({ ...w, readOnly: true }, { jobs: ['godot'] }, { now }).state, 'active', 'reviews and gates commit nothing');
+  assert.equal(classifyWorker({ dispatchedAt: ago(30) }, { jobs: ['godot'] }, { now }).state, 'active');
+});
+
+test('judgeRun: a slow worker makes the verdict SLOW (not STALLED), with a slowProd and no cancel prod', () => {
+  const now = Date.now();
+  const since = now - 30 * MIN;
+  const landed = [{ sha: 'abc', at: ago(3), subject: 'fix the menu', branch: 'swarm/r--w-1' }];
+  const slow = { slot: 'slow0001', model: 'p:m', environment: 'box-1', state: 'slow', quietMinutes: 1, noCommitMinutes: 66, jobs: ['godot'], thread: 't-s' };
+  for (const j of [
+    judgeRun({ workers: [slow], landed, lastLandedAt: now - 3 * MIN, now, sinceMs: since }),
+    judgeRun({ workers: [slow], landed: [], lastLandedAt: now - 70 * MIN, now, sinceMs: since }),
+  ]) {
+    assert.equal(j.verdict, 'SLOW');
+    assert.equal(j.prod, undefined, 'a slow worker is alive: never cancelled');
+    assert.equal(j.leadCheck, undefined);
+    assert.match(j.slowProd, /slow0001.*thread t-s.*no commit for 66 min/);
+    assert.equal(j.counts.slow, 1);
+    assert.ok(j.update.some((l) => /^SLOW: slow0001 .*no commit for 66 min while running godot/.test(l)), j.update.join('\n'));
+  }
+});
+
+test('ETA: parsed from the ledger line (placeholders ignored) and put first in update', () => {
+  assert.deepEqual(parseEta('- **Status:** RUNNING\n- **ETA:** 03:30Z (~90 min) | **Critical path:** T5a -> I1 -> gate\n'), { eta: '03:30Z (~90 min)', criticalPath: 'T5a -> I1 -> gate' });
+  assert.deepEqual(parseEta('- **ETA:** (Lead: when) | **Critical path:** (Lead: chain)'), {});
+  assert.deepEqual(parseEta('no line'), {});
+  const now = Date.now();
+  const j = judgeRun({ workers: [], landed: [], lastLandedAt: now - 5 * MIN, now, sinceMs: now - 30 * MIN, eta: '03:30Z', criticalPath: 'T5a' });
+  assert.equal(j.update[0], 'ETA 03:30Z; critical path: T5a.');
+});
+
+test('tickDecision: the Coordinator posts on the first tick, a moved ETA, slow, stalled or finished; otherwise stays quiet', () => {
+  const base = { ok: true, verdict: 'PROGRESS', ledgerStatus: 'RUNNING', eta: '03:30Z', criticalPath: 'T5a', slow: [], stalled: [] };
+  const first = tickDecision(base, null);
+  assert.equal(first.post, true);
+  assert.deepEqual(first.postReasons, ['first tick']);
+  const quiet = tickDecision(base, first.state);
+  assert.equal(quiet.post, false, 'commits landing alone is not worth a post');
+  assert.deepEqual(tickDecision({ ...base, eta: '04:10Z' }, first.state).postReasons, ['ETA moved']);
+  assert.deepEqual(tickDecision({ ...base, criticalPath: 'I1' }, first.state).postReasons, ['ETA moved']);
+  const slow = tickDecision({ ...base, verdict: 'SLOW', slow: ['s1'] }, first.state);
+  assert.deepEqual(slow.postReasons, ['slow']);
+  assert.equal(slow.repeat, undefined);
+  assert.deepEqual(tickDecision({ ...base, verdict: 'SLOW', slow: ['s1'] }, slow.state).repeat, ['s1'], 'flagged two ticks running');
+  const st = tickDecision({ ...base, verdict: 'STALLED', stalled: ['s2'] }, first.state);
+  assert.deepEqual(st.postReasons, ['stalled']);
+  assert.deepEqual(tickDecision({ ...base, verdict: 'STALLED', stalled: ['s2'] }, st.state).repeat, ['s2']);
+  assert.deepEqual(tickDecision({ ...base, ledgerStatus: 'COMPLETE' }, first.state).postReasons, ['finished']);
 });
 
 test('judgeRun: never "no change": it reports what landed, what runs, and a STALLED verdict with a prod', () => {
@@ -181,7 +239,7 @@ test('box workers: the configured probe supplies file changes and live jobs; wit
     return p;
   };
   const f = runFixture(t, { config: (c) => { c.watchdog = { boxProbe: { 'box-1': [] } }; } });
-  const busy = probe(f.dir, `echo "HEAD 1"; echo "MTIME $(($(date +%s) - 3000))"; echo "JOB godot"`);
+  const busy = probe(f.dir, `echo "HEAD $(($(date +%s) - 600))"; echo "MTIME $(($(date +%s) - 3000))"; echo "JOB godot"`);
   const cfg = JSON.parse(fs.readFileSync(f.configPath, 'utf8'));
   cfg.watchdog.boxProbe['box-1'] = [busy];
   fs.writeFileSync(f.configPath, JSON.stringify(cfg));
@@ -193,6 +251,15 @@ test('box workers: the configured probe supplies file changes and live jobs; wit
   assert.equal(w.workers[0].state, 'active');
   assert.deepEqual(w.workers[0].jobs, ['godot']);
   assert.equal(w.verdict, 'WORKING');
+
+  // Same live job, but its last commit is from before dispatch (90 min): slow, not active.
+  cfg.watchdog.boxProbe['box-1'] = [probe(f.dir, `echo "HEAD 1"; echo "MTIME $(date +%s)"; echo "JOB godot"`)];
+  fs.writeFileSync(f.configPath, JSON.stringify(cfg));
+  w = f.swOk('watchdog', '--run', f.runId, '--no-fetch');
+  assert.equal(w.workers[0].state, 'slow');
+  assert.deepEqual(w.slow, ['box11111']);
+  assert.equal(w.verdict, 'SLOW');
+  assert.equal(w.thresholds.slowMinutes, 45);
 
   cfg.watchdog.boxProbe['box-1'] = [probe(f.dir, `echo "HEAD 1"; echo "MTIME $(($(date +%s) - 3000))"`)];
   fs.writeFileSync(f.configPath, JSON.stringify(cfg));
@@ -237,14 +304,38 @@ test('watchdog arm/disarm: without the ACP bridge it hands back the schedule_tas
   assert.ok(fin.companions.some((p) => p.endsWith('.workers.json')));
 });
 
-test('the status check-in prompt runs the watchdog, posts output every tick and prods a stalled Lead once', () => {
+test('the status check-in prompt is one quiet --tick call: posts only on post:true, ETA first, prods only as a backstop', () => {
   const prompt = buildStatusPrompt({ runId: '2026-12-01T19-57-00-demo-abcd', scriptPath: '/s/swarm.mjs', configPath: '/c.json', everyMs: 30 * MIN, leads: [{ stream: null, threadId: 't-lead' }] });
-  assert.match(prompt, /node "\/s\/swarm.mjs" watchdog --run 2026-12-01T19-57-00-demo-abcd --since 30m --config "\/c.json"/);
-  assert.match(prompt, /Never post "no change"/);
+  assert.match(prompt, /node "\/s\/swarm.mjs" watchdog --run 2026-12-01T19-57-00-demo-abcd --since 30m --tick --config "\/c.json"/);
+  assert.match(prompt, /`post: false`: end the turn without writing anything/);
+  assert.match(prompt, /ETA and critical-path line first/);
   assert.match(prompt, /STALLED/);
-  assert.match(prompt, /with a `prod`, send it to the Lead in one `t3_thread_send`/);
+  assert.match(prompt, /`SLOW`/);
+  assert.match(prompt, /`prod` in one `t3_thread_send` .* only when `leadWatchdog.armed` is false or the same workers are in `repeat`/);
   assert.match(prompt, /`leadCheck`/);
-  assert.doesNotMatch(prompt, /post nothing/);
+  assert.match(prompt, /Never `t3_thread_read` a worker thread/);
+});
+
+test('watchdog --tick keeps the Coordinator\'s tick state: quiet when nothing moved, posts when the ledger ETA moves', (t) => {
+  const f = runFixture(t);
+  const ledger = path.join(f.runsDir, `${f.runId}.md`);
+  commitAt(f, f.repo, 'feat: integrated', 5); // something landed recently, nothing in flight: not a stall
+  assert.match(fs.readFileSync(ledger, 'utf8'), /\*\*ETA:\*\* \(Lead/, 'new ledgers carry the ETA line for the Lead');
+  let w = f.swOk('watchdog', '--run', f.runId, '--no-fetch');
+  assert.equal(w.post, undefined, 'plain watchdog (the Lead) keeps no tick state');
+  assert.equal(w.eta, undefined);
+  assert.ok(!fs.existsSync(path.join(f.runsDir, `${f.runId}.tick.json`)));
+  w = f.swOk('watchdog', '--run', f.runId, '--no-fetch', '--tick');
+  assert.equal(w.post, true);
+  w = f.swOk('watchdog', '--run', f.runId, '--no-fetch', '--tick');
+  assert.equal(w.post, false);
+  fs.writeFileSync(ledger, fs.readFileSync(ledger, 'utf8').replace(/- \*\*ETA:\*\*.*\n/, '- **ETA:** 03:30Z | **Critical path:** T2 -> gate\n'));
+  w = f.swOk('watchdog', '--run', f.runId, '--no-fetch', '--tick');
+  assert.equal(w.eta, '03:30Z');
+  assert.equal(w.criticalPath, 'T2 -> gate');
+  assert.deepEqual(w.postReasons, ['ETA moved']);
+  assert.equal(w.update[0], 'ETA 03:30Z; critical path: T2 -> gate.');
+  assert.equal(f.swOk('watchdog', '--run', f.runId, '--no-fetch', '--tick').post, false);
 });
 
 test('doctor rejects a malformed watchdog block', (t) => {

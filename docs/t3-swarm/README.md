@@ -122,8 +122,10 @@ If your subscriptions differ in size, tell the router. Each billing bucket gets 
 
 T3 wakes a Lead only when a worker returns, so a worker that hangs or dies quietly would go unnoticed. Two checks look for it, both running `swarm.mjs watchdog`:
 
-- **The Lead's own self-wake** (every 15 minutes, armed with `watchdog arm` once its first worker is out). It lists workers that are `stalled` (no commit, file change or live process for 20 minutes) or `unverified`, and the Lead cancels, salvages and re-dispatches them.
-- **The Coordinator's status check-in** (every 30 minutes). Each tick posts what landed since the last tick and what is running, never "no change". On `STALLED` (a stalled worker, or nothing landed for 45 minutes with nothing running) it says so and prods the Lead once. It is the backstop if the Lead never armed its wake or died.
+- **The Lead's own self-wake** (every 15 minutes, armed with `watchdog arm` once its first worker is out). It lists workers that are `stalled` (no commit, file change or live process for 20 minutes) or `unverified`, and the Lead cancels, salvages and re-dispatches them. Workers that are `slow` (a live process but no commit for 45 minutes, such as a long balance run) are steered to commit WIP and split the work, never cancelled.
+- **The Coordinator's status check-in** (every 30 minutes, `watchdog --tick`). It posts only when the ETA or critical path moved, a worker is slow or stalled, or the run finished, and leads with the ETA and the critical-path item from the ledger's `**ETA:** ... | **Critical path:** ...` line (the Lead keeps it current). Otherwise it ends without a post. On `STALLED` it prods the Lead only if the Lead's own watchdog isn't armed or didn't act by the next tick. It is the backstop if the Lead never armed its wake or died.
+
+The Lead plans by critical path: it starts the longest dependency chain first, branches every worker from the integration branch (never from another worker's unmerged branch, landing any shared contract first), and merges each track as soon as it passes its checks and reviews.
 
 ```json
 {
@@ -131,6 +133,7 @@ T3 wakes a Lead only when a worker returns, so a worker that hangs or dies quiet
   "watchdog": {
     "stallMinutes": 20,
     "landStallMinutes": 45,
+    "slowMinutes": 45,
     "boxProbe": { "my-box": ["/path/to/run-on-box", "my-box"] }
   }
 }

@@ -66,8 +66,8 @@ Details: **`references/quota.md`**.
    ```bash
    node "<script-path>" init "<short-slug>" --goal "<1-2 sentence goal>"
    ```
-   - Record the outcome, boundaries, and any user-specified limit. Turn each required outcome into a **Completion Checklist** row and name the evidence that would prove it. In **Verify**, record targeted worker checks and the Lead gate from project docs. Check that the assigned machines have the prerequisites. Save the full gate for the integrated result unless a baseline run is needed.
-   - Sketch the first independent tasks before `init`, including useful read-only work alongside edits. Choose `--max-parallel <n>` when that work, machine capacity, and quota support a wider local pool. Use the configured cap when capacity is uncertain. State the cap and what limits the first dispatch. The Lead keeps a backlog and refills slots as workers return.
+   - **Fill in only Goal, Done criteria, Boundaries and Verify** (plus any user-specified limit). Turn each required outcome into a **Completion Checklist** row and name the evidence that would prove it. In **Verify**, record targeted worker checks and the Lead gate from project docs. Check that the assigned machines have the prerequisites. Leave **Tasks**, tiers, ordering, the critical path and the ETA to the Lead.
+   - Choose `--max-parallel <n>` when the work, machine capacity, and quota support a wider local pool; else use the configured cap. State the cap in one line.
    - **Git safety:** if `git.dirty` is true, dispatch the Lead with `isolation: "worktree"` or ask the user to commit/stash.
    - **Boxes (optional):** right after `init`, if the user has a box skill (e.g. `t3-box-router`) and the plan benefits from remote machines, get and register the run's boxes through it (with `t3-box-router`: `box-router swarm-setup --run <runId> ...`, then paste `policyLine` into Boundaries). Otherwise every worker runs locally. See **`references/boxes.md`**.
 

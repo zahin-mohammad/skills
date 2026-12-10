@@ -39,6 +39,7 @@ import {
 import {
   DEFAULT_STALL_MINUTES,
   DEFAULT_LAND_STALL_MINUTES,
+  DEFAULT_SLOW_MINUTES,
   DEFAULT_SINCE_MINUTES,
   DEFAULT_WATCHDOG_EVERY_MS,
   readWorkerRecords,
@@ -58,6 +59,8 @@ import {
   probeBox,
   classifyWorker,
   judgeRun,
+  parseEta,
+  tickDecision,
   buildWatchdogPrompt,
 } from "./swarm-watch.mjs";
 import { probedProviders, probeEnabled, probeSource, readUsage, exhaustion, exhaustedWindows, groupsFor, summarize as summarizeUsage } from "./swarm-usage.mjs";
@@ -837,6 +840,7 @@ const BOOLEAN_FLAGS = new Set([
   "help",
   "broad",
   "no-fetch",
+  "tick",
   "compact",
   "no-brief",
   "strict",
@@ -1158,7 +1162,7 @@ function validateWatchdog(config, errors) {
   const w = config.watchdog;
   if (w === undefined) return;
   if (!w || typeof w !== "object" || Array.isArray(w)) return errors.push("`watchdog` must be an object.");
-  for (const k of ["stallMinutes", "landStallMinutes", "everyMs"]) {
+  for (const k of ["stallMinutes", "landStallMinutes", "slowMinutes", "everyMs"]) {
     if (w[k] !== undefined && !(Number.isFinite(w[k]) && w[k] > 0)) errors.push(`watchdog.${k} must be a positive number.`);
   }
   if (w.boxProbe !== undefined) {
@@ -2296,10 +2300,12 @@ Commands:
   dispatched --slot <waveSlot> --thread <childThreadId> [--branch b] [--worktree p] [--task id]
   dispatched [--run <id>] <slot>=<thread>[@<branch>] ...
                                            Record one or a whole wave of dispatched workers for the watchdog
-  watchdog [check] --run <id> [--since 30m|ISO] [--stall <min>] [--repo <path>] [--no-fetch]
-                                           Read-only: what landed since --since, which workers are active,
-                                           stalled (quiet --stall min, no live job) or unverified; verdict
-                                           PROGRESS|WORKING|IDLE|STALLED, update lines and a prod for the Lead
+  watchdog [check] --run <id> [--since 30m|ISO] [--stall <min>] [--repo <path>] [--no-fetch] [--tick]
+                                           Read-only: what landed since --since, the ledger's ETA and critical
+                                           path, which workers are active, slow (live job, no commit for 45+
+                                           min), stalled (quiet --stall min, no live job) or unverified; verdict
+                                           PROGRESS|WORKING|IDLE|SLOW|STALLED, update lines and a prod for the
+                                           Lead. --tick (the Coordinator's check-in only) adds post/postReasons
   watchdog arm|disarm --run <id> [--scheduled-task <id>] [--every-ms <ms>]
                                            The Lead's 15-minute self-wake (schedule_task bound to its thread)
   report --model <provider:model> --outcome done|blocked|quota|unavailable [--run id] [--slot waveSlot]
@@ -3402,6 +3408,7 @@ load then; prefer Mode 1 or solo.
 `;
     const content = `# Swarm Run: ${runId}
 - **Status:** RUNNING
+- **ETA:** (Lead: when the run should finish) | **Critical path:** (Lead: the longest remaining dependency chain)
 
 ## Goal & Boundaries
 - **Goal:** ${goal}
@@ -3948,7 +3955,7 @@ ${completionChecklist}
     const sub = ["arm", "disarm", "check"].includes(positional[1]) ? positional[1] : "check";
     const runId = currentRun();
     if (runId && !fs.existsSync(runLedgerPath(runId)) && fs.existsSync(path.join(ARCHIVE_DIR, `${runId}.md`))) {
-      out({ ok: true, run: runId, ledgerStatus: "ARCHIVED", verdict: "FINISHED", update: [`Run ${runId} is finished and archived.`] });
+      out({ ok: true, run: runId, ledgerStatus: "ARCHIVED", verdict: "FINISHED", update: [`Run ${runId} is finished and archived.`], ...(cliFlags.tick ? { post: true, postReasons: ["finished"] } : {}) });
       return;
     }
     if (!runId || !fs.existsSync(runLedgerPath(runId))) {
@@ -3958,6 +3965,15 @@ ${completionChecklist}
     if (sub === "arm") return out(...armWatchdog(runId, configPath));
     if (sub === "disarm") return out(...disarmWatchdog(runId));
     const res = watchRun(config, runId);
+    if (res.ok && cliFlags.tick) {
+      // Only the Coordinator's check-in keeps tick state, so the Lead's own watchdog runs don't hide a moved ETA.
+      const file = path.join(RUNS_DIR, `${runId}.tick.json`);
+      let last = null;
+      try { last = JSON.parse(fs.readFileSync(file, "utf8")); } catch {}
+      const t = tickDecision(res, last);
+      try { fs.writeFileSync(file, JSON.stringify(t.state, null, 2) + "\n"); } catch {}
+      Object.assign(res, { post: t.post, postReasons: t.postReasons, ...(t.repeat ? { repeat: t.repeat } : {}) });
+    }
     out(res, res.ok ? 0 : 1);
     return;
   }
@@ -3972,6 +3988,7 @@ function watchCfg(config) {
   return {
     stallMinutes: posInt(cliFlags.stall, posInt(w.stallMinutes, DEFAULT_STALL_MINUTES)),
     landStallMinutes: posInt(w.landStallMinutes, DEFAULT_LAND_STALL_MINUTES),
+    slowMinutes: posInt(w.slowMinutes, DEFAULT_SLOW_MINUTES),
     everyMs: posInt(w.everyMs, DEFAULT_WATCHDOG_EVERY_MS),
     boxProbe: w.boxProbe && typeof w.boxProbe === "object" ? w.boxProbe : {},
   };
@@ -4176,7 +4193,7 @@ function watchRun(config, runId) {
   }
   const judged = workers.map((w) => {
     const { _ev, legacy, ...rest } = w;
-    const c = classifyWorker(w, _ev, { now, stallMinutes: cfg.stallMinutes });
+    const c = classifyWorker(w, _ev, { now, stallMinutes: cfg.stallMinutes, slowMinutes: cfg.slowMinutes });
     return {
       ...rest,
       ...c,
@@ -4195,7 +4212,8 @@ function watchRun(config, runId) {
   const base = baseSha && repo && gitOk(repo, ["cat-file", "-e", `${baseSha}^{commit}`]) ? baseSha : null;
   const landed = repo ? landedSince(repo, allRefs, sinceMs, { base }) : [];
   const lastLandedAt = repo ? lastLanded(repo, allRefs, base) : null;
-  const judgement = judgeRun({ workers: judged, landed, lastLandedAt, now, sinceMs, landStallMinutes: cfg.landStallMinutes, stallMinutes: cfg.stallMinutes });
+  const eta = parseEta(ledgerText(ledger));
+  const judgement = judgeRun({ workers: judged, landed, lastLandedAt, now, sinceMs, landStallMinutes: cfg.landStallMinutes, stallMinutes: cfg.stallMinutes, ...eta });
   const boxWorkers = judged.filter((w) => w.remote && !w.readOnly);
   if (boxWorkers.length && !Object.keys(cfg.boxProbe).length) warnings.push('No watchdog.boxProbe in config: box workers are judged by the commits they push. Set "watchdog": { "boxProbe": { "<box label>": ["<command that runs one shell command on that box>"] } } to see their file changes and live jobs.');
 
@@ -4205,13 +4223,15 @@ function watchRun(config, runId) {
     ledgerStatus: readLedgerStatus(ledger),
     at: new Date(now).toISOString(),
     since: new Date(sinceMs).toISOString(),
+    ...eta,
     ...judgement,
     landed,
     workers: judged,
     stalled: judged.filter((w) => w.state === "stalled").map((w) => w.slot),
+    slow: judged.filter((w) => w.state === "slow").map((w) => w.slot),
     unverified: judged.filter((w) => w.state === "unverified").map((w) => w.slot),
     leadWatchdog: records.leadWatchdog ? { armed: true, ...records.leadWatchdog } : { armed: false },
-    thresholds: { stallMinutes: cfg.stallMinutes, landStallMinutes: cfg.landStallMinutes },
+    thresholds: { stallMinutes: cfg.stallMinutes, landStallMinutes: cfg.landStallMinutes, slowMinutes: cfg.slowMinutes },
     ...(warnings.length ? { warnings } : {}),
   };
 }
