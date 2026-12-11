@@ -86,8 +86,9 @@ test('viewer resolves models for existing remote workers and picks up execution 
   assert.equal(nodes.get('direct').modelSelected, false);
 });
 
-function createMinimalViewerDb(dir) {
-  const dbPath = join(dir, 'state.sqlite');
+function createMinimalViewerDb(dir, name = 'state.sqlite') {
+  mkdirSync(dir, { recursive: true });
+  const dbPath = join(dir, name);
   const db = new DatabaseSync(dbPath);
   db.exec(`
     CREATE TABLE orchestration_v2_projection_threads (thread_id, title, default_provider, created_at, updated_at, deleted_at, payload_json);
@@ -244,4 +245,31 @@ test('viewer --detach fails fast on invalid DB path without hanging', { skip: !D
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('viewer --detach without --db reads the DB under T3CODE_HOME, even though the detached env drops it', { skip: !DatabaseSync || process.platform === 'win32', timeout: 15_000 }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'swarm-viewer-t3home-'));
+  const t3Home = join(dir, 't3-custom');
+  createMinimalViewerDb(join(t3Home, 'userdata'), 'statev2.sqlite');
+  let pid = null;
+  t.after(() => {
+    if (pid && isAlive(pid)) { try { process.kill(pid, 'SIGKILL'); } catch {} }
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const out = execFileSync(process.execPath, [viewer, '--detach', '--root', 'root', '--port', '0', '--interval', '250'], {
+    encoding: 'utf8',
+    env: { ...process.env, T3CODE_HOME: t3Home, T3_SWARM_HOME: dir, T3_SWARM_VIZ_NO_LAUNCHCTL: '1', T3_SWARM_VIZ_NO_SYSTEMD: '1' },
+  });
+  const started = JSON.parse(out.trim());
+  assert.equal(started.ok, true);
+  pid = started.pid;
+  assert.equal(readProcessEnv(pid).includes('T3CODE_HOME'), false, 'detached env should stay clean');
+  let body;
+  for (let i = 0; i < 20; i++) {
+    body = await (await fetch(`${started.url}/v2/state`, { signal: AbortSignal.timeout(2_000) })).json();
+    if (body.nodes?.length || body.meta?.lastError) break;
+    await delay(100);
+  }
+  assert.equal(body.meta.lastError ?? null, null);
+  assert.equal(body.nodes.find((n) => n.id === 'root')?.title, 'Coordinator');
 });

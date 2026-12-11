@@ -2,7 +2,7 @@
 /**
  * swarm-viz.mjs — live tree view of a T3 swarm (prototype).
  *
- * Reads T3 Code's local state DB (~/.t3/userdata/statev2.sqlite) READ-ONLY, rebuilds the
+ * Reads T3 Code's local state DB ($T3CODE_HOME/userdata/statev2.sqlite, default ~/.t3) READ-ONLY, rebuilds the
  * thread tree under one root thread (Coordinator -> Lead -> Workers), and streams it to a
  * page over server-sent events: node status from each thread's latest run, edge pulses for
  * briefs/messages sent down and results sent up, and per-node activity (commands, tools).
@@ -15,6 +15,8 @@
  *   --run     the swarm run: writes runs/<runId>.viz.pid so `swarm.mjs finish` stops this viewer, and exits
  *             on its own once the run's ledger is archived.
  *   --detach  start in the background, print {"ok","url","port","pid"} once it is listening, and return.
+ *   --db      T3's state DB. Defaults to $T3CODE_HOME/userdata/statev2.sqlite (T3 sets T3CODE_HOME in agent
+ *             shells; a custom T3 home such as ~/.t3-work keeps its threads there), else ~/.t3/userdata.
  * Machines are named by their T3 link labels.
  *
  * The DB schema is T3-internal and unversioned: every query lives in the "T3 adapter"
@@ -44,7 +46,8 @@ if (argv.includes("--help") || argv.includes("-h")) {
   console.log("Usage: node swarm-viz.mjs [--root <threadId>] [--port 4777] [--run <runId>] [--detach] [--db <path>] [--interval 1000]");
   process.exit(0);
 }
-const DB_PATH = arg("db", path.join(os.homedir(), ".t3/userdata/statev2.sqlite"));
+const T3_HOME = process.env.T3CODE_HOME ? path.resolve(process.env.T3CODE_HOME) : path.join(os.homedir(), ".t3");
+const DB_PATH = path.resolve(arg("db", path.join(T3_HOME, "userdata", "statev2.sqlite")));
 const SWARM_HOME = arg("swarm-home", process.env.T3_SWARM_HOME || path.join(os.homedir(), ".t3/swarm")); // same override as swarm.mjs
 const RUNS_DIR = path.join(SWARM_HOME, "runs");
 const ARCHIVE_DIR = path.join(SWARM_HOME, "archive");
@@ -71,17 +74,20 @@ function cleanDetachEnv() {
 }
 function normalizeDetachArgs(args) {
   const out = [];
-  let hasSwarmHome = false;
+  let hasSwarmHome = false, hasDb = false;
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
     if (a === "--detach") continue;
     if ((a === "--db" || a === "--swarm-home") && args[i + 1]) {
       if (a === "--swarm-home") hasSwarmHome = true;
+      else hasDb = true;
       out.push(a, path.resolve(args[++i]));
       continue;
     }
     out.push(a);
   }
+  // The detached child runs with a clean env (no T3CODE_HOME), so pin the DB this shell resolved.
+  if (!hasDb) out.push("--db", DB_PATH);
   if (!hasSwarmHome && process.env.T3_SWARM_HOME) {
     out.push("--swarm-home", path.resolve(process.env.T3_SWARM_HOME));
   }
@@ -679,7 +685,7 @@ function tick() {
   readTx(() => {
     ROOT = resolveRoot();
     const rootRow = q.thread.get(ROOT);
-    if (!rootRow) throw new Error(`Root thread ${ROOT} not found.`);
+    if (!rootRow) throw new Error(`Root thread ${ROOT} not found in ${DB_PATH}. If T3 runs from a custom home, pass --db <T3CODE_HOME>/userdata/statev2.sqlite.`);
     upsertThread(rootRow);
     for (const row of q.descendants.all(ROOT)) upsertThread(row);
     // parents before children so senderThreadId lookups resolve
