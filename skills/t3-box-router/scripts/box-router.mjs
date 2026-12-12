@@ -86,6 +86,63 @@ function currentRepoKey() {
   }
 }
 
+function gitOut(args) {
+  try {
+    return execFileSync("git", args, {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+      timeout: 5000,
+    });
+  } catch {
+    return null;
+  }
+}
+
+/** Read-only git working tree check for `advise`: dirty state and unpushed commits. Never mutates git. */
+function inspectGitState() {
+  const inside = gitOut(["rev-parse", "--is-inside-work-tree"]);
+  if (!inside || inside.trim() !== "true") return { isGitRepo: false, branch: null, dirty: false, unpushed: false };
+  const rawBranch = (gitOut(["rev-parse", "--abbrev-ref", "HEAD"]) || "").trim();
+  const hasHead = gitOut(["rev-parse", "--verify", "HEAD"]) != null;
+  const detached = hasHead && rawBranch === "HEAD";
+  const branch = rawBranch && rawBranch !== "HEAD" ? rawBranch : null;
+  const status = gitOut(["--no-optional-locks", "status", "--porcelain"]);
+  const dirtyUnknown = status == null;
+  const dirty = dirtyUnknown || status.trim().length > 0;
+  let upstream = false;
+  let ahead = null;
+  let unpushed = false;
+  if (!hasHead) {
+    upstream = false;
+    unpushed = true;
+  } else if (branch) {
+    const upRef = (gitOut(["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"]) || "").trim();
+    const compareRef = upRef.startsWith("origin/") ? "@{u}" : `origin/${branch}`;
+    const aheadRaw = gitOut(["rev-list", "--count", `${compareRef}..HEAD`]);
+    if (aheadRaw != null && /^\d+$/.test(aheadRaw.trim())) {
+      upstream = true;
+      ahead = Number(aheadRaw.trim());
+      unpushed = ahead > 0;
+    } else {
+      upstream = false;
+      unpushed = true;
+    }
+  } else {
+    const contained = gitOut(["branch", "-r", "--list", "origin/*", "--contains", "HEAD"]);
+    unpushed = !(contained && contained.trim().length > 0);
+  }
+  return {
+    isGitRepo: true,
+    branch,
+    ...(detached ? { detached: true } : {}),
+    dirty,
+    ...(dirtyUnknown ? { dirtyUnknown: true } : {}),
+    unpushed,
+    upstream,
+    ...(ahead != null ? { ahead } : {}),
+  };
+}
+
 // Branch names end up in a shell line the worker runs on the box. Check our own rules (charset and the ref
 // format rules), then ask git when it is installed. A missing git leaves the stricter local check in force.
 function checkBranchFlags(options) {
@@ -637,6 +694,48 @@ async function cmdSwarmSetup(config, options, repo) {
   };
 }
 
+async function cmdAdvise(options) {
+  const configPath = store.homePaths(HOME).config;
+  if (!fs.existsSync(configPath)) {
+    return {
+      ok: true,
+      configured: false,
+      recommend: "local",
+      ready: true,
+      action: "stay_local",
+      machine: { label: "local", remote: false },
+      blockers: [],
+      note: "t3-box-router is not configured on this machine; continue locally and run setup only if the user asks.",
+      next: "Continue locally.",
+    };
+  }
+  const loaded = await loadConfigOrError();
+  if (loaded.error) return loaded.error;
+  const { config } = loaded;
+  checkKnownLabels("advise", options, config);
+  const now = Date.now();
+  const state = reapBringUps(store.readState(HOME, config, now), now);
+  const patch = await refreshPatch(config, state);
+  const clean = cleanPatch(patch);
+  const mergedNow = Date.now();
+  let merged = facts.mergeFactPatch(config, state, clean, mergedNow);
+  if (clean?.[profile.DISCOVERY_PATCH_KEY]) merged = profile.recordDiscovered(merged, clean[profile.DISCOVERY_PATCH_KEY]);
+  const externalCooldowns = store.readSwarmEnvCooldowns(store.resolveSwarmHome(), mergedNow);
+  const repo = currentRepoKey();
+  const git = inspectGitState();
+  const { result } = engine.decide("advise", {
+    config,
+    state: merged,
+    options: { ...options, git },
+    repo,
+    now: mergedNow,
+    externalCooldowns,
+  });
+  if (!result || typeof result !== "object" || Array.isArray(result)) return result;
+  const unprofiledBoxes = profile.unprofiledBoxes({ config, state: merged, now: mergedNow, proposeLabel: facts.proposeLabel });
+  return { ...result, unprofiledBoxes };
+}
+
 async function cmdDoctor(config, options, repo, patch) {
   const result = await decideWith("doctor", { config, options, repo, patch });
   if (!result || typeof result !== "object" || Array.isArray(result)) return result;
@@ -677,6 +776,7 @@ async function main(argv) {
   if (command === "discover") return cmdDiscover();
   if (command === "probe") return cmdProbe(options);
   if (command === "apply-probe") return cmdApplyProbe(options);
+  if (command === "advise") return cmdAdvise(options);
 
   const loaded = await loadConfigOrError();
   if (loaded.error) return loaded.error;

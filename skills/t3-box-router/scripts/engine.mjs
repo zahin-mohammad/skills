@@ -378,52 +378,68 @@ function needsObservationResult(pending) {
 function evaluate(ctx, machine) {
   const { config, state, repo, now } = ctx;
   const health = deriveHealth(config, state, machine, repo, now);
-  const reject = (reason) => ({ status: 'rejected', reason, health });
+  const reject = (reason, code, extra = null) => ({ status: 'rejected', code, reason, health, ...(extra ?? {}) });
 
-  if (ctx.allowed && !ctx.allowed.has(machine.label)) return reject(ctx.allowedReason ?? 'Excluded by placement restriction.');
-  if (ctx.deny?.has(machine.label)) return reject('Denied for this repo by config.');
+  if (ctx.allowed && !ctx.allowed.has(machine.label)) {
+    return reject(ctx.allowedReason ?? 'Excluded by placement restriction.', 'placement_restricted');
+  }
+  if (ctx.deny?.has(machine.label)) return reject('Denied for this repo by config.', 'repo_denied');
   if (machine.remote && !MACHINE_KINDS.includes(machine.kind)) {
-    return reject(`Machine kind ${machine.kind} is not supported.`);
+    return reject(`Machine kind ${machine.kind} is not supported.`, 'unsupported_kind');
   }
   if (machine.remote && ctx.checkLease) {
     const lease = activeLease(state, ctx.run, now);
-    if (!lease || !arr(lease.machines).includes(machine.label)) return reject(`Not leased to run ${ctx.run}.`);
+    if (!lease || !arr(lease.machines).includes(machine.label)) {
+      return reject(`Not leased to run ${ctx.run}.`, 'not_leased');
+    }
   }
   const missingTags = ctx.needs.filter((t) => !machine.tags.includes(t));
   if (missingTags.length) {
-    return reject(`Missing required tag${missingTags.length > 1 ? 's' : ''} ${missingTags.join(', ')}.`);
+    return reject(
+      `Missing required tag${missingTags.length > 1 ? 's' : ''} ${missingTags.join(', ')}.`,
+      'missing_tags',
+      { missingTags },
+    );
   }
   const vram = vramShortfall(config, machine, ctx.needs, now);
-  if (vram) return reject(vram);
+  if (vram) return reject(vram, 'insufficient_vram');
 
   let providers;
   let projectId;
   const missing = [];
   if (machine.remote) {
     const cd = coolingReason(state, machine.label, now);
-    if (cd != null) return reject(cd);
+    if (cd != null) return reject(cd, 'cooling');
     const bu = activeBringUp(state, machine.label, now, machine.environmentId);
-    if (bu) return reject(bringUpReason(bu));
+    if (bu) return reject(bringUpReason(bu), 'bring_up_running');
 
     const link = freshFact(config, state, machine, 'link', now);
     if (link) {
       const lv = linkVerdict(config, link, now);
-      if (lv) return reject(lv.reason);
+      if (lv) {
+        const linkCode = lv.state === 'unlinked' ? 'unlinked' : lv.state === 'ready' ? 'read_only_link' : 'unreachable';
+        return reject(lv.reason, linkCode);
+      }
     } else missing.push('link');
 
     const prov = freshFact(config, state, machine, 'providers', now);
     if (prov) {
       providers = arr(prov.value);
-      if (!providers.length) return reject('No provider can run a child task there.');
-      if (ctx.provider && !providers.includes(ctx.provider)) return reject(`Provider ${ctx.provider} cannot run there.`);
+      if (!providers.length) return reject('No provider can run a child task there.', 'no_providers');
+      if (ctx.provider && !providers.includes(ctx.provider)) {
+        return reject(`Provider ${ctx.provider} cannot run there.`, 'provider_unavailable');
+      }
     } else missing.push('providers');
 
-    if (repo == null) return reject('No repository key; a remote placement needs a project for this repo.');
+    if (repo == null) return reject('No repository key; a remote placement needs a project for this repo.', 'no_repo');
     const proj = freshFact(config, state, machine, 'projects', now);
     if (proj) {
       projectId = proj.value?.[repo] ?? proj.value?.[String(repo).toLowerCase()];
       if (!projectId) {
-        return reject(`No project observed for ${repo}. Read t3_project_list once more before concluding it is absent.`);
+        return reject(
+          `No project observed for ${repo}. Read t3_project_list once more before concluding it is absent; if absent, clone and register it on ${machine.label} (t3_project_clone + t3_project_create), then re-observe t3_project_list.`,
+          'no_project',
+        );
       }
     } else missing.push('projects');
   }
@@ -431,18 +447,25 @@ function evaluate(ctx, machine) {
   if (ctx.checkCapacity) {
     const mine = ctx.slots.filter((s) => s.label === machine.label);
     if (mine.length >= machine.maxConcurrent) {
-      return reject(`No free slot (${mine.length} of ${machine.maxConcurrent} in use).`);
+      return reject(`No free slot (${mine.length} of ${machine.maxConcurrent} in use).`, 'capacity_full');
     }
     const heldExclusive = new Set(mine.flatMap((s) => arr(s.exclusive)));
     const clash = ctx.needs.filter((t) => machine.exclusive.includes(t) && heldExclusive.has(t));
-    if (clash.length) return reject(`Exclusive tag ${clash.join(', ')} is in use.`);
+    if (clash.length) return reject(`Exclusive tag ${clash.join(', ')} is in use.`, 'exclusive_in_use');
     if (health.state === 'recovering' && mine.length >= 1) {
-      return reject('Recovering after an outage: one slot at a time, and one is in use.');
+      return reject('Recovering after an outage: one slot at a time, and one is in use.', 'recovering');
     }
   }
 
   if (missing.length) {
-    return { status: 'pending', missing, calls: observationCalls(machine, missing), health, reason: `Needs a fresh observation of ${missing.join(', ')}.` };
+    return {
+      status: 'pending',
+      code: 'needs_observation',
+      missing,
+      calls: observationCalls(machine, missing),
+      health,
+      reason: `Needs a fresh observation of ${missing.join(', ')}.`,
+    };
   }
   return { status: 'eligible', providers, projectId, health };
 }
@@ -555,6 +578,62 @@ function simulate(baseCtx, machines, prefers, count, optimistic) {
   // Final evaluation explains why no further placement was possible.
   const finalEval = new Map(machines.map((m) => [m.label, evaluate({ ...baseCtx, slots }, m)]));
   return { picks, finalEval };
+}
+
+function fixForRejection(code, machine, repo, ev) {
+  switch (code) {
+    case 'no_project':
+      return `Verify with t3_project_list on ${machine.label}; if absent, clone and register ${repo} (t3_project_clone + t3_project_create), then re-observe t3_project_list and retry.`;
+    case 'no_repo':
+      return 'Run from a git checkout with an origin remote, or continue locally.';
+    case 'needs_observation':
+      return 'Call the listed T3 observation tools, pipe them to box-router observe, and retry.';
+    case 'missing_tags':
+      return `Machine ${machine.label} lacks ${arr(ev?.missingTags).join(', ') || 'required tags'}. Re-probe or add extraTags in config.json if installed, or adjust --needs.`;
+    case 'insufficient_vram':
+      return `Free GPU VRAM on ${machine.label} is below minGpuFreeVramMb. Wait for VRAM to free up, re-probe, or omit --needs gpu for CPU-only workloads.`;
+    case 'capacity_full':
+      return `Wait for a slot on ${machine.label} to finish (or release stale slots with box-router done).`;
+    case 'exclusive_in_use':
+      return `Wait for the active exclusive-tag slot on ${machine.label} to finish.`;
+    case 'cooling':
+      return `Wait for ${machine.label}'s cooldown to expire, or clear it with box-router clear-cooldown ${machine.label} once healthy.`;
+    case 'unreachable':
+      return `Bring ${machine.label} back online (or run acquire if a bringUp hook is configured).`;
+    case 'unlinked':
+      return `Ask the user to link or renew ${machine.label} (t3_environment_link).`;
+    case 'provider_unavailable':
+      return `Sign in the requested provider on ${machine.label}, or pick a provider already available there.`;
+    case 'no_providers':
+      return `Sign in a child-capable provider on ${machine.label}.`;
+    case 'read_only_link':
+      return `Grant full-access to ${machine.label}'s link if it should run tasks.`;
+    default:
+      return null;
+  }
+}
+
+const DELIBERATE_SKIP_CODES = new Set(['placement_restricted', 'repo_denied', 'not_leased']);
+
+function higherTierSkippedFor(machines, evals, winner, repo) {
+  if (!winner) return [];
+  const out = [];
+  for (const m of machines) {
+    if (m.label === winner.label) continue;
+    if (outranks(m, winner) <= 0) continue;
+    const ev = evals.get(m.label);
+    if (!ev || (ev.status !== 'rejected' && ev.status !== 'pending')) continue;
+    if (DELIBERATE_SKIP_CODES.has(ev.code)) continue;
+    const fix = fixForRejection(ev.code, m, repo, ev);
+    out.push({
+      label: m.label,
+      ...(m.remote && m.environmentId ? { environmentId: m.environmentId } : {}),
+      code: ev.code ?? 'rejected',
+      reason: ev.reason,
+      ...(fix ? { fix } : {}),
+    });
+  }
+  return out;
 }
 
 function skippedFor(machines, evals, winner) {
@@ -739,13 +818,203 @@ function decidePlace(config, state, options, repo, now, newId) {
     next.leases[run] = { ...next.leases[run], expiresAt: iso(now + d.leaseTtlHours * HOUR) };
   }
 
-  if (!batch) return { state: next, result: { ok: true, ...placements[0] } };
+  if (!batch) {
+    const higherTierSkipped = higherTierSkippedFor(req.machines, picks[0].evals, picks[0].machine, repo);
+    return {
+      state: next,
+      result: {
+        ok: true,
+        ...placements[0],
+        ...(higherTierSkipped.length ? { higherTierSkipped } : {}),
+      },
+    };
+  }
   const result = { ok: true, placements };
+  const lowestWinner = picks.reduce((worst, p) => (outranks(p.machine, worst) < 0 ? p.machine : worst), picks[0].machine);
+  const higherTierSkipped = higherTierSkippedFor(req.machines, initialEval, lowestWinner, repo);
+  if (higherTierSkipped.length) result.higherTierSkipped = higherTierSkipped;
   if (placements.length < count) {
     result.shortfall = count - placements.length;
     result.skipped = req.machines.map((m) => ({ label: m.label, reason: finalEval.get(m.label).reason ?? 'Not eligible.' }));
   }
   return { state: next, result };
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// advise (non-booking placement & handoff recommendation)
+
+function decideAdvise(config, state, options, repo, now) {
+  const req = resolveRequest('place', config, options, repo);
+  if (req.error) return { state, result: fail(req.error) };
+  const slots = activeSlots(state, now);
+  const baseCtx = {
+    config,
+    state,
+    repo,
+    now,
+    needs: req.needs,
+    provider: options.provider ?? null,
+    allowed: req.allowed,
+    allowedReason: req.allowedReason,
+    deny: req.deny,
+    run: null,
+    checkLease: false,
+    checkCapacity: true,
+    slots,
+  };
+  const iterative = options.iterative === true;
+  const git = options.git && typeof options.git === 'object' ? options.git : null;
+  const optimistic = simulate(baseCtx, req.machines, req.prefers, 1, true);
+  const concrete = simulate(baseCtx, req.machines, req.prefers, 1, false);
+  const evals = new Map(req.machines.map((m) => [m.label, evaluate(baseCtx, m)]));
+
+  const summarize = (m, ev) => ({
+    label: m.label,
+    remote: m.remote,
+    ...(m.remote && m.environmentId ? { environmentId: m.environmentId } : {}),
+    priority: m.priority,
+    tags: m.tags.slice(),
+    activeSlots: slots.filter((s) => s.label === m.label).length,
+    maxConcurrent: m.maxConcurrent,
+    ...(m.remote && ev?.providers ? { providers: ev.providers } : {}),
+    ...(m.remote && ev?.projectId ? { projectId: ev.projectId } : {}),
+  });
+
+  const optPick = optimistic.picks[0] ?? null;
+  if (optPick?.evaluation.status === 'pending') {
+    const m = optPick.machine;
+    const ev = optPick.evaluation;
+    const fallbackPick = concrete.picks[0] ?? null;
+    const fallbackRemote = fallbackPick?.machine.remote ? summarize(fallbackPick.machine, fallbackPick.evaluation) : null;
+    return {
+      state,
+      result: {
+        ok: true,
+        recommend: 'local',
+        ready: false,
+        action: 'observe_then_retry',
+        machine: { label: 'local', remote: false },
+        candidate: summarize(m, ev),
+        ...(fallbackRemote ? { fallbackRemote } : {}),
+        blockers: [
+          {
+            code: 'needs_observation',
+            label: m.label,
+            ...(m.environmentId ? { environmentId: m.environmentId } : {}),
+            reason: ev.reason,
+            fix: fixForRejection('needs_observation', m, repo, ev),
+          },
+        ],
+        needsObservation: { calls: mergeCalls([ev.calls]), observe: OBSERVE_COMMAND },
+        ...(git ? { git } : {}),
+        next: `Refresh observations for ${m.label} (${OBSERVE_COMMAND}) and re-run advise, or continue locally.`,
+      },
+    };
+  }
+
+  const pick = concrete.picks[0] ?? null;
+  if (!pick) {
+    const blockers = req.machines
+      .filter((m) => evals.get(m.label)?.status === 'rejected')
+      .map((m) => {
+        const ev = evals.get(m.label);
+        const fix = fixForRejection(ev.code, m, repo, ev);
+        return {
+          code: ev.code ?? 'rejected',
+          label: m.label,
+          ...(m.remote && m.environmentId ? { environmentId: m.environmentId } : {}),
+          reason: ev.reason,
+          ...(fix ? { fix } : {}),
+        };
+      });
+    return {
+      state,
+      result: {
+        ok: true,
+        recommend: 'local',
+        ready: false,
+        action: 'stay_local',
+        machine: { label: 'local', remote: false },
+        blockers,
+        ...(git ? { git } : {}),
+        next: 'No configured machine satisfied the constraints; inspect blockers or relax --needs.',
+      },
+    };
+  }
+
+  const { machine, evaluation } = pick;
+  const higherTierSkipped = higherTierSkippedFor(req.machines, evals, machine, repo);
+  if (machine.remote) {
+    const blockers = [];
+    if (git?.dirty) {
+      blockers.push({
+        code: 'dirty_tree',
+        reason: git.dirtyUnknown
+          ? 'Could not verify working tree cleanliness (git status failed or timed out).'
+          : 'Working tree has uncommitted changes that a remote checkout on origin will not see.',
+        fix: iterative
+          ? 'Commit and push local changes before t3_thread_handoff, or stay local until ready to hand off.'
+          : 'Commit and push local changes (or use a configured handoff hook) before delegating to the box.',
+      });
+    }
+    if (git?.unpushed) {
+      blockers.push({
+        code: 'unpushed',
+        reason: git.detached
+          ? 'Detached HEAD is not on any remote branch on origin.'
+          : git.upstream === false
+            ? 'Current branch has no pushed ref on origin.'
+            : `Current branch has ${git.ahead ?? 'unpushed'} commit(s) not pushed to origin.`,
+        fix: 'Push the current branch to origin before delegating or handing off.',
+      });
+    }
+    const recommend = iterative ? 'handoff' : 'delegate';
+    const ready = blockers.length === 0;
+    const action = iterative ? 't3_thread_handoff' : 'place_and_delegate';
+    const needsFlag = req.needs.length ? ` --needs ${req.needs.join(',')}` : '';
+    const baseFlag = git?.branch ? ` --base ${git.branch}` : ' --base <branch>';
+    const placeCmd = `box-router place${needsFlag}${baseFlag} --branch <worker-branch>`;
+    const next = iterative
+      ? ready
+        ? `Hand off this thread to ${machine.label} with t3_thread_handoff (environmentId ${machine.environmentId}; books no router slot).`
+        : `Resolve blockers (commit & push) before t3_thread_handoff to ${machine.label}, or stay local for this turn.`
+      : ready
+        ? `Book a slot with \`${placeCmd}\` and delegate_task to ${machine.label} (or \`swarm pick-worker --direct --place ${machine.label}${needsFlag}${baseFlag}\`).`
+        : `Resolve blockers (commit & push) before booking ${machine.label} with \`${placeCmd}\`.`;
+    return {
+      state,
+      result: {
+        ok: true,
+        recommend,
+        ready,
+        action,
+        machine: summarize(machine, evaluation),
+        target: { environmentId: machine.environmentId, projectId: evaluation.projectId },
+        blockers,
+        ...(higherTierSkipped.length ? { higherTierSkipped } : {}),
+        ...(git ? { git } : {}),
+        next,
+      },
+    };
+  }
+
+  const next = higherTierSkipped.length
+    ? `Higher-priority box ${higherTierSkipped.map((b) => b.label).join(', ')} was skipped (${higherTierSkipped.map((b) => b.code).join(', ')}). Fix the reason in higherTierSkipped to use it, or continue locally.`
+    : 'Continue locally.';
+  return {
+    state,
+    result: {
+      ok: true,
+      recommend: 'local',
+      ready: true,
+      action: 'stay_local',
+      machine: summarize(machine, evaluation),
+      blockers: [],
+      ...(higherTierSkipped.length ? { higherTierSkipped } : {}),
+      ...(git ? { git } : {}),
+      next,
+    },
+  };
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1186,6 +1455,8 @@ export function decide(command, { config, state, options = {}, repo = null, now,
     case 'place':
       if (typeof newId !== 'function') throw new TypeError('decide: newId is required for place.');
       return decidePlace(config, s, opts, repo, now, newId);
+    case 'advise':
+      return decideAdvise(config, s, opts, repo, now);
     case 'done':
       return decideDone(config, s, opts, now);
     case 'report':

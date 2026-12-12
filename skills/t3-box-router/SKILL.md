@@ -1,11 +1,14 @@
 ---
 name: t3-box-router
 description: >-
-  Choose which machine (this one or a linked T3 Code box) runs a delegated task, book a slot there,
-  and hand back the T3 target and Git handoff text. Use when the user asks to run work on another machine or
-  box, when t3-swarm asks for the user's box skill to acquire, register or release boxes for a run, when a swarm
-  run ledger's Boundaries contain a "Box routing (t3-box-router)" policy line, or to set up the box inventory.
-  A delegated worker or child that was already placed must not route: it only follows its handoff.
+  Choose which machine (this one or a linked T3 Code box) runs heavy or delegated work, advise on
+  handoff vs delegation, book capacity slots, and hand back the T3 target and Git handoff text. Use
+  proactively before sustained heavy local compute (3D rendering/baking such as Blender, video/media
+  encoding, ML, or multi-core builds/test suites expected to saturate CPU/GPU for more than 1–2 min)
+  or tasks needing hardware/tools this machine lacks; when the user asks to run work on another
+  machine or box; when t3-swarm asks for the user's box skill or a swarm run ledger's Boundaries
+  contain a "Box routing (t3-box-router)" policy line; or to set up the box inventory. A delegated
+  worker or child that was already placed must not route: it only follows its handoff.
 ---
 
 # t3-box-router — Machine Placement
@@ -26,6 +29,12 @@ Run `box-router doctor` (or `box-router status` / `list` to inspect live slots, 
 - **Auto-observation:** the router automatically finds `t3` on `PATH`, `~/.t3/bin/t3`, or `T3CODE_CLI_PATH` for link checks, and when T3 Code's ACP MCP bridge (`T3_ACP_MCP_NODE` / `T3_ACP_MCP_CALL`) is available, automatically refreshes `t3_environment_links`, `orchestrator_capabilities`, and paginated `t3_project_list` itself—zero manual `needsObservation` round-trips.
 - **Manual fallback (`needsObservation`):** only when neither `t3` nor the ACP bridge is available, call **only** the listed tools (`t3_environment_links`, `orchestrator_capabilities`, `t3_project_list`, following `nextCursor`) and pipe them to `box-router observe` (`pages: [...]`, `result: {...}`, or a single record object are all accepted).
 - **Machine profiles:** `place`, `acquire`, and `list`/`status` report `unprofiledBoxes`. Probe new/stale boxes asynchronously ([references/probe.md](references/probe.md)); never block placement on probing.
+
+## Heavy local work (advise first)
+
+Before running sustained heavy compute locally (including in a `solo` thread), run `box-router advise [--needs <tags>] [--prefers <tags>] [--iterative]`. It writes no state and books no slot.
+- `configured: false` or `recommend: "local"` → continue locally (never start setup unasked). If `higherTierSkipped` lists a `no_project` box, see [references/heavy.md](references/heavy.md#missing-project-bootstrap-no_project).
+- `recommend: "handoff"` (`--iterative`) → resolve any `dirty_tree`/`unpushed` blockers, then hand off with `t3_thread_handoff` (no router slot booked). `recommend: "delegate"` → place & delegate below. Full workflow: [references/heavy.md](references/heavy.md).
 
 ## Standalone: place → delegate → done
 

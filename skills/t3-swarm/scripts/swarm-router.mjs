@@ -73,10 +73,12 @@ function run(script, args, timeoutMs) {
  * Book one placement for one worker. Returns { ok:true, placement, target, briefAddendum, notes[] } or the
  * router's own failure envelope (needsObservation, skipped, error) with ok:false.
  */
-export function routerPlace(script, { run: runId, provider, base, place = null, needs = null, prefers = null, readOnly = false, timeoutMs = 60_000 }) {
-  const args = ["place", "--run", runId, "--count", "1"];
+export function routerPlace(script, { run: runId = null, provider, base, branch = null, place = null, needs = null, prefers = null, readOnly = false, timeoutMs = 60_000 }) {
+  const args = ["place", "--count", "1"];
+  if (runId) args.push("--run", runId);
   if (provider) args.push("--provider", provider);
   if (base) args.push("--base", base);
+  if (branch && !readOnly) args.push("--branch", branch);
   if (place) args.push("--place", place);
   const csv = (v) => (Array.isArray(v) ? v.filter(Boolean).join(",") : typeof v === "string" ? v.trim() : "");
   const needsCsv = csv(needs);
@@ -94,7 +96,14 @@ export function routerPlace(script, { run: runId, provider, base, place = null, 
   if (res.ok !== true) return { ...res, ok: false, ...(notes.length ? { notes } : {}) };
   const one = Array.isArray(res.placements) ? res.placements[0] : res;
   if (!one?.placement?.label) return { ok: false, error: "box-router place returned no placement.", router: res };
-  return { ok: true, placement: one.placement, target: one.target || {}, briefAddendum: one.briefAddendum || null, notes };
+  return {
+    ok: true,
+    placement: one.placement,
+    target: one.target || {},
+    briefAddendum: one.briefAddendum || null,
+    ...(res.higherTierSkipped ? { higherTierSkipped: res.higherTierSkipped } : {}),
+    notes,
+  };
 }
 
 export function routerDone(script, slotId, { outcome = "ok", minCooldown = null, timeoutMs = 30_000 } = {}) {

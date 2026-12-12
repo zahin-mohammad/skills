@@ -85,8 +85,7 @@ when `python3` is on `PATH`), and `nvidia-smi --query-gpu=memory.free --format=c
 NVIDIA box). It makes no network requests and writes nothing. It never looks for credentials, environment files, key
 stores or sign-ins.
 
-Besides `tools`, the report has `extraTools` (`pil`, `numpy`, `uv`, `magick` for `magick` or `convert`, `rg`: presence
-only), and when it could read them `gpu.freeVramMb` (the largest free VRAM of one GPU, in MiB) and `bootId`.
+Besides `tools`, the report has `extraTools` (`pil`, `numpy`, `uv`, `magick` for `magick` or `convert`, `rg`, `blender` via `PATH`, macOS `Blender.app`, `/snap/bin/blender`, or Flatpak `org.blender.Blender` exports, and `ffmpeg`: presence only), and when it could read them `gpu.freeVramMb` (the largest free VRAM of one GPU, in MiB) and `bootId`. Custom tarball or Steam Blender installs are not probed; declare them with `extraTags: ["blender"]`.
 
 ## Owner attestations (cred: and secret: only)
 
@@ -133,7 +132,7 @@ Profile tags:
 - `ram-<N>g`, where N is the nominal size (31.2 GB reports as `ram-32g`);
 - `display` and `virtual-display` (Xvfb);
 - `xcode`, `ios-sim`, `android-sdk`, `godot`, `docker` and `gh` when found;
-- `pil`, `numpy`, `uv`, `magick` and `rg` when found (`extraTools`);
+- `pil`, `numpy`, `uv`, `magick`, `rg`, `blender` and `ffmpeg` when found (`extraTools`);
 - each attestation that is `true`.
 
 A stale profile keeps contributing its tags until it is replaced; staleness only puts the box in

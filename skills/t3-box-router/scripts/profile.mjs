@@ -36,7 +36,7 @@ export const PROFILE_DEFAULT_KEYS = Object.freeze(Object.keys(PROFILE_DEFAULTS))
 export const DISCOVERY_PATCH_KEY = "@links";
 export const TOOL_KEYS = Object.freeze(["xcode", "ios-sim", "android-sdk", "godot", "docker", "gh"]);
 /** Python, media and search tools (probe `extraTools`, presence only). Each true one becomes a tag of the same name. */
-export const EXTRA_TOOL_KEYS = Object.freeze(["pil", "numpy", "uv", "magick", "rg"]);
+export const EXTRA_TOOL_KEYS = Object.freeze(["pil", "numpy", "uv", "magick", "rg", "blender", "ffmpeg"]);
 export const ATTESTATION_PATTERN = /^(?:cred|secret):[a-z0-9][a-z0-9._-]{0,56}$/;
 export const LIMITS = Object.freeze({ cpuCores: 4096, ramGb: 65536, gpuCount: 64, vramMb: 1 << 20, attestations: 32, urls: 4, url: 200, label: 200 });
 

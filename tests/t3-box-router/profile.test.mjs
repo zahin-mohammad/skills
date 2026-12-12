@@ -537,23 +537,37 @@ function runningHost(opts = {}, results = {}) {
 
 test("probeMachine reports Python, media and search tools, running only the fixed import checks", () => {
   const host = runningHost(
-    { executables: ["/usr/bin/python3", "/usr/bin/uv", "/opt/bin/convert", "/usr/bin/rg"] },
+    { executables: ["/usr/bin/python3", "/usr/bin/uv", "/opt/bin/convert", "/usr/bin/rg", "/usr/bin/blender", "/usr/bin/ffmpeg"] },
     { pil: { ok: true, stdout: "" }, numpy: { ok: false, stdout: "" } },
   );
   const r = probeMachine({ host, now: NOW });
-  assert.deepEqual(r.extraTools, { pil: true, numpy: false, uv: true, magick: true, rg: true });
+  assert.deepEqual(r.extraTools, { pil: true, numpy: false, uv: true, magick: true, rg: true, blender: true, ffmpeg: true });
   assert.deepEqual(host.calls.sort(), ["numpy", "pil"]);
   for (const key of host.calls) assert.ok(Object.hasOwn(PROBE_COMMANDS, key));
   const probe = sanitizeProbe(r).probe;
   assert.deepEqual(probe.extraTools, r.extraTools);
   const tags = profileTags(probe);
-  for (const t of ["pil", "uv", "magick", "rg"]) assert.ok(tags.includes(t), t);
+  for (const t of ["pil", "uv", "magick", "rg", "blender", "ffmpeg"]) assert.ok(tags.includes(t), t);
   assert.equal(tags.includes("numpy"), false);
 
   // Without python3 on PATH nothing runs, and every tool is reported absent.
   const bare = runningHost();
-  assert.deepEqual(probeMachine({ host: bare }).extraTools, { pil: false, numpy: false, uv: false, magick: false, rg: false });
+  assert.deepEqual(probeMachine({ host: bare }).extraTools, { pil: false, numpy: false, uv: false, magick: false, rg: false, blender: false, ffmpeg: false });
   assert.deepEqual(bare.calls, []);
+
+  // Platform-specific Blender installs (macOS app bundle, Linux snap and Flatpak exports) are presence-only.
+  const macBlender = runningHost({ platform: "darwin", arch: "arm64", executables: ["/Applications/Blender.app/Contents/MacOS/Blender"] });
+  assert.equal(probeMachine({ host: macBlender }).extraTools.blender, true);
+  assert.deepEqual(macBlender.calls, []);
+
+  const flatpakSys = runningHost({ executables: ["/var/lib/flatpak/exports/bin/org.blender.Blender"] });
+  assert.equal(probeMachine({ host: flatpakSys }).extraTools.blender, true);
+
+  const flatpakUser = runningHost({ executables: ["/home/u/.local/share/flatpak/exports/bin/org.blender.Blender"] });
+  assert.equal(probeMachine({ host: flatpakUser }).extraTools.blender, true);
+
+  const snapBlender = runningHost({ executables: ["/snap/bin/blender"] });
+  assert.equal(probeMachine({ host: snapBlender }).extraTools.blender, true);
 });
 
 test("probeMachine reads free VRAM from nvidia-smi or amdgpu sysfs, and the Linux boot ID", () => {

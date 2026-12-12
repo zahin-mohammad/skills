@@ -7,11 +7,12 @@
  * What it reads, and nothing more:
  *   - os.platform(), os.arch(), the CPU count and total memory;
  *   - whether named files and directories exist (/sys/class/drm vendor IDs, /proc/driver/nvidia/gpus,
- *     /Applications/Xcode.app, the Android SDK's adb, Godot.app), and the xcode-select link;
+ *     /Applications/Xcode.app, the Android SDK's adb, Godot.app, Blender.app, /snap/bin/blender,
+ *     Flatpak org.blender.Blender exports), and the xcode-select link;
  *   - AMD VRAM totals in /sys/class/drm/card<N>/device/mem_info_vram_{total,used}, and the Linux boot ID in
  *     /proc/sys/kernel/random/boot_id;
  *   - whether named executables are on PATH (Xvfb, xvfb-run, godot, docker, gh, adb, uv, magick, convert, rg,
- *     python3, nvidia-smi), by file mode only;
+ *     blender, ffmpeg, python3, nvidia-smi), by file mode only;
  *   - these environment variables only: PATH, PATHEXT, HOME, DISPLAY, WAYLAND_DISPLAY, ANDROID_HOME,
  *     ANDROID_SDK_ROOT, DEVELOPER_DIR.
  * It runs only the fixed argument vectors in PROBE_COMMANDS, without a shell, with a 5 s timeout, stdin and stderr
@@ -23,7 +24,7 @@
  *
  * Output: one JSON object { kind: "t3-box-router-probe", version: 1, probedAt, os, arch, cpuCores, ramGb,
  * gpu: { count, vendor, freeVramMb? }, display: { native, virtual }, tools: { xcode, ios-sim, android-sdk, godot,
- * docker, gh }, extraTools: { pil, numpy, uv, magick, rg }, bootId?, attestations? }. freeVramMb (the largest free
+ * docker, gh }, extraTools: { pil, numpy, uv, magick, rg, blender, ffmpeg }, bootId?, attestations? }. freeVramMb (the largest free
  * VRAM of one GPU, in MiB) and bootId appear only when read. Feed it to `box-router apply-probe <label>
  * [--environment-id <id>]` on the orchestrating machine.
  */
@@ -201,6 +202,19 @@ function bootId(host) {
   return BOOT_ID_RE.test(id) ? id : null;
 }
 
+function hasBlender(host) {
+  if (onPath(host, "blender")) return true;
+  if (host.platform === "darwin") {
+    return host.isExecutable("/Applications/Blender.app/Contents/MacOS/Blender") || host.exists("/Applications/Blender.app");
+  }
+  if (host.platform === "linux") {
+    if (host.isExecutable("/snap/bin/blender")) return true;
+    if (host.isExecutable("/var/lib/flatpak/exports/bin/org.blender.Blender")) return true;
+    if (host.homedir && host.isExecutable(path.join(host.homedir, ".local/share/flatpak/exports/bin/org.blender.Blender"))) return true;
+  }
+  return false;
+}
+
 /** Python, media and search tools often needed on boxes: presence only. */
 function extraTools(host) {
   const python = onPath(host, "python3");
@@ -211,6 +225,8 @@ function extraTools(host) {
     uv: onPath(host, "uv"),
     magick: onPath(host, "magick") || (host.platform !== "win32" && onPath(host, "convert")),
     rg: onPath(host, "rg"),
+    blender: hasBlender(host),
+    ffmpeg: onPath(host, "ffmpeg"),
   };
 }
 

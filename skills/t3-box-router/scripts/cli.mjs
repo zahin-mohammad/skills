@@ -45,6 +45,7 @@ const FLAGS = {
   "max-parallel": ["maxParallel", "count"],
   "environment-id": ["environmentId", "environmentId"],
   attest: ["attest", "attest"],
+  iterative: ["iterative", "bool"],
 };
 const PHASE2_FLAGS = new Set(["affinity", "kind", "config"]);
 const OUTCOMES = new Set(["ok", "failed", "unreachable"]);
@@ -67,6 +68,12 @@ export const COMMANDS = {
     positionals: [0, 0],
     usage: "place [--count N] [--run <runId>] [--needs a,b] [--prefers a,b] [--provider <id>] [--place local|box|<label>] [--base <branch> --branch <worker-branch>] [--read-only]",
     summary: "Select and book placements. With --run, base defaults to swarm/<runId> and each placement gets its own worker branch swarm/<runId>--w-<slot>. --read-only hands a detached worktree, no branch, findings in the final message.",
+  },
+  advise: {
+    flags: ["needs", "prefers", "provider", "place", "iterative"],
+    positionals: [0, 0],
+    usage: "advise [--needs a,b] [--prefers a,b] [--provider <id>] [--place local|box|<label>] [--iterative]",
+    summary: "Non-booking placement check for heavy or delegated work. Recommends local, delegate, or handoff (with --iterative), reports git and machine blockers with fixes, and writes no state.",
   },
   done: {
     flags: ["slot", "outcome", "min-cooldown"],
@@ -325,7 +332,7 @@ export function parseArgv(argv) {
 export function checkKnownLabels(command, options, config) {
   const machines = config?.machines || {};
   const known = (l) => l === "local" || Object.prototype.hasOwnProperty.call(machines, l);
-  if (command === "place" && options.place && options.place !== "box" && !known(options.place)) {
+  if ((command === "place" || command === "advise") && options.place && options.place !== "box" && !known(options.place)) {
     fail(`--place ${options.place}: no machine with that label in config. Use local, box or one of: ${Object.keys(machines).join(", ") || "(none)"}.`);
   }
   if (options.label !== undefined && !known(options.label)) {

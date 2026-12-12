@@ -29,6 +29,8 @@ Answer simple requests and handle routine local changes directly, without runnin
 
 For any dispatch follow the host's required tools. Use the installed `t3-swarm` execution skill for provider routing and full runs. Review, direct and parallel use its lightweight flow. Respect the returned worker cap, leave unnecessary slots idle and reserve time for verification. When the result calls for independent review, have a different agent check the finished work within the cap. If delegation is unavailable, self-review and disclose any missing required independent check. Never substitute a different provider for an explicit user choice.
 
+Machine placement is orthogonal to staffing (including `solo`): before running sustained heavy compute locally (3D rendering/baking, media encoding, ML, multi-core builds or tests), ask the installed box skill (`box-router advise`) whether to hand off or delegate to a remote machine; if none is installed or it recommends `local`, run here.
+
 ## Adapt and record
 
 At a material scope, capacity or dependency change, run `check <id>` with the **current** flags. It keeps the original budget unless explicitly resized for changed scope. Narrow the team when work becomes serial or quota tightens. Preserve useful work, settle or cancel outstanding assignments and release resources before changing ownership. Never replace workers the user stopped. Keep related fixes with their owner when allowed. Reassess at the budget, finish necessary checks and avoid speculative work.

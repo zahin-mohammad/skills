@@ -278,6 +278,7 @@ function loadHealthLocked() {
   health.outcomes = isObj(health.outcomes) ? health.outcomes : {};
   health.recentQuotaErrors = isObj(health.recentQuotaErrors) ? health.recentQuotaErrors : {};
   health.activeWaves = isObj(health.activeWaves) ? health.activeWaves : {};
+  health.directSlots = Array.isArray(health.directSlots) ? health.directSlots : [];
   health.unavailable = isObj(health.unavailable) ? health.unavailable : {};
 
   const now = Date.now();
@@ -295,6 +296,16 @@ function loadHealthLocked() {
     if (live.length !== (Array.isArray(list) ? list.length : -1)) mutated = true;
     if (live.length) health.activeWaves[key] = live;
     else delete health.activeWaves[key];
+  }
+  // Direct router slot bookings expire at their recorded expiresAt (or 180m fallback)
+  const liveDirect = health.directSlots.filter((s) => {
+    if (!s?.id) return false;
+    if (s.expiresAt && Number.isFinite(Date.parse(s.expiresAt))) return Date.parse(s.expiresAt) > now;
+    return s.at && now - Date.parse(s.at) < 180 * 60_000;
+  });
+  if (liveDirect.length !== health.directSlots.length) {
+    health.directSlots = liveDirect;
+    mutated = true;
   }
   // Plain round-robin cursors were replaced by weighted credits
   if ("cursors" in health) {
@@ -1846,21 +1857,37 @@ function ledgerRow(pick) {
  * Any failure rolls back router bookings and saves nothing.
  */
 async function pickWave(config, health, specs, opts) {
-  const { avoidSet, excludeSet, readOnly = false, forceWave = false, needs = null, prefers = null, strict = false, fallback = false } = opts;
+  const { avoidSet, excludeSet, readOnly = false, forceWave = false, needs = null, prefers = null, base: optBase = null, branch: optBranch = null, strict = false, fallback = false } = opts;
   const run = currentRun();
   const stream = run ? currentStream() : null;
   const waveKey = waveKeyOf(run, stream);
   let place = opts.place;
   const lease = activeLease(router(), run);
   const delegate = Boolean(lease) && (!place || place === "box" || place === "auto");
+  // Mode 1 (--direct) box placement is strictly opt-in via --place box|auto|<label> or --needs/--prefers.
+  // Read-only direct reviews stay local unless explicitly pinned with --place so they see the local diff.
+  const directOptIn = Boolean(cliFlags.direct) && !run && place !== "local" && (Boolean(place) || Boolean(needs) || Boolean(prefers));
+  const directRouter = directOptIn && !(readOnly && !place);
+  // Hard direct constraints (--needs or explicit --place box|<label>) must fail rather than silently running local;
+  // only --place auto and --prefers allow soft local fallback.
+  const hardDirect = directRouter && (Boolean(needs) || (Boolean(place) && place !== "auto"));
   if (place === "auto") place = null;
   const script = delegate ? routerScript(router(), SKILL_DIR) : null;
   if (delegate && !script) {
     return { ok: false, status: "router_unavailable", error: `Run ${run} holds a t3-box-router lease, but box-router.mjs wasn't found (box config scriptPath, or ../t3-box-router next to this skill).`, hint: "Place with the router yourself, then pin its label here with --place <label> (--place local for a local placement)." };
   }
+  if (directRouter && !optBase) {
+    return { ok: false, error: "Direct box placement requires --base <branch> (pushed to origin) so the remote worker knows what to check out." };
+  }
+  if (directRouter && optBranch && specs.length > 1) {
+    return { ok: false, error: "--branch can only be used with a single worker pick; omit --branch for multi-worker --direct picks so each worker gets its own branch." };
+  }
+  const hasRouterConfig = Boolean(router().config);
+  const directScript = directRouter && hasRouterConfig ? routerScript(router(), SKILL_DIR) : null;
   const booked = [];
-  const rollback = () => { for (const id of booked) routerRelease(script, id); };
-  const base = delegate ? integrationBranchOf(run, stream) : null;
+  const rollbackScript = script || directScript;
+  const rollback = () => { if (rollbackScript) for (const id of booked) routerRelease(rollbackScript, id); };
+  const base = delegate ? integrationBranchOf(run, stream) : optBase;
   const active = health.activeWaves[waveKey] || [];
   const batchCounts = new Map();
   if (weightsCfg(config).maxSessionsPerBucket && active.length) {
@@ -1872,13 +1899,14 @@ async function pickWave(config, health, specs, opts) {
   }
   const envBatch = new Map();
   const picks = [];
+  const directBooked = [];
   for (const spec of specs) {
     const parsed = parseSpec(spec, config.defaults?.workerDepth || "medium");
     if (parsed.error) {
       rollback();
       return { ok: false, error: parsed.error };
     }
-    const pick = await selectOneWorker(config, health, parsed.tier, parsed.depth, avoidSet, excludeSet, batchCounts, { place, envBatch, delegate, strict, fallback });
+    const pick = await selectOneWorker(config, health, parsed.tier, parsed.depth, avoidSet, excludeSet, batchCounts, { place, envBatch, delegate: delegate || directRouter, strict, fallback });
     if (!pick.ok) {
       rollback();
       return pick;
@@ -1911,6 +1939,71 @@ async function pickWave(config, health, specs, opts) {
       };
       if (placed.briefAddendum) pick.briefAddendum = placed.briefAddendum;
       if (placed.notes?.length) pick.placement.notes = placed.notes;
+    } else if (directRouter) {
+      if (!directScript) {
+        const missingReason = hasRouterConfig
+          ? "t3-box-router config exists, but box-router.mjs was not found (config scriptPath, or ../t3-box-router next to this skill)."
+          : "t3-box-router is not configured on this machine.";
+        if (hardDirect) {
+          rollback();
+          return { ok: false, status: "router_unavailable", error: missingReason };
+        }
+        pick.placementFallback = { reason: `${missingReason} Running locally.` };
+      } else {
+        const directBranch = readOnly ? null : optBranch || `direct/w-${crypto.randomBytes(4).toString("hex")}`;
+        const placed = routerPlace(directScript, { run: null, provider: pick.provider, base, branch: directBranch, place, needs, prefers, readOnly });
+        if (!placed.ok) {
+          if (placed.usage === true || hardDirect) {
+            rollback();
+            const { ok: _ok, ...rest } = placed;
+            return {
+              ...rest,
+              ok: false,
+              status: placed.needsObservation ? "needs_observation" : "placement_failed",
+              error: `box-router couldn't place ${parsed.tier}:${parsed.depth} (${pick.provider}:${pick.model}): ${placed.error || "no placement"}`,
+            };
+          }
+          pick.placementFallback = {
+            reason: placed.error || "box-router could not place remotely; running locally.",
+            ...(placed.needsObservation ? { needsObservation: placed.needsObservation } : {}),
+            ...(placed.skipped ? { skipped: placed.skipped } : {}),
+          };
+        } else {
+          const remote = placed.placement.remote === true || (placed.placement.label !== "local" && Boolean(placed.target?.environmentId));
+          if (!remote) {
+            if (placed.placement.slot?.id) routerRelease(directScript, placed.placement.slot.id);
+            pick.placementFallback = {
+              reason: placed.placement.why || "box-router selected local; running locally.",
+              ...(placed.higherTierSkipped ? { higherTierSkipped: placed.higherTierSkipped } : {}),
+            };
+          } else {
+            const slotId = placed.placement.slot?.id;
+            if (slotId) {
+              booked.push(slotId);
+              directBooked.push({
+                id: slotId,
+                at: new Date().toISOString(),
+                ...(placed.placement.slot?.expiresAt ? { expiresAt: placed.placement.slot.expiresAt } : {}),
+                model: `${pick.provider}:${pick.model}`,
+                environment: placed.placement.label,
+                via: "t3-box-router",
+              });
+            }
+            pick.target = { ...pick.target, environmentId: placed.target.environmentId, projectId: placed.target.projectId };
+            pick.placement = {
+              environment: placed.placement.label,
+              remote: true,
+              via: "t3-box-router",
+              environmentId: placed.target.environmentId,
+              projectId: placed.target.projectId,
+              ...(placed.placement.slot ? { slot: placed.placement.slot } : {}),
+              ...(placed.placement.why ? { why: placed.placement.why } : {}),
+            };
+            if (placed.briefAddendum) pick.briefAddendum = placed.briefAddendum;
+            if (placed.notes?.length) pick.placement.notes = placed.notes;
+          }
+        }
+      }
     }
     if (readOnly) pick.readOnly = true;
     pick.waveSlot = pick.placement?.slot?.id || crypto.randomBytes(4).toString("hex");
@@ -1940,13 +2033,16 @@ async function pickWave(config, health, specs, opts) {
       ...picks.map((p) => ({ id: p.waveSlot, at, model: `${p.provider}:${p.model}`, bucket: p.bucket, tier: `${p.tier}:${p.depth}`, environment: p.placement?.environment || "local", remote: Boolean(p.placement?.remote), ...(p.placement?.via ? { via: p.placement.via } : {}) })),
     ];
   }
+  if (directBooked.length) {
+    health.directSlots = [...(health.directSlots || []), ...directBooked];
+  }
   const buckets = [...new Set(picks.flatMap((p) => p.eligibleBuckets || []))];
   return {
     ok: true,
     picks,
     ...(run ? { run } : {}),
     ...(waveKey ? { wave: { key: waveKey, cap, localInFlight: inFlight + adding, ...(forceWave ? { forced: true } : {}) } } : {}),
-    ...(delegate ? { placedBy: "t3-box-router" } : {}),
+    ...(delegate || directBooked.length ? { placedBy: "t3-box-router" } : {}),
     ...singleBucketInfo(buckets, [...new Set(picks.map((p) => p.tier))].join("+")),
   };
 }
@@ -2097,6 +2193,16 @@ function releaseWave(health, { run, stream, slot, model }) {
     return { waveKey: key, ...gone };
   }
   return null;
+}
+
+// Pop a direct router booking by explicit box-slot ID (Mode 1 --direct picks).
+function releaseDirectSlot(health, boxSlot) {
+  const list = health.directSlots;
+  if (!boxSlot || !Array.isArray(list) || !list.length) return null;
+  const i = list.findIndex((s) => s?.id === boxSlot);
+  if (i === -1) return null;
+  const [gone] = list.splice(i, 1);
+  return gone;
 }
 
 // report --outcome quota on the run's current Lead: when it failed within 5 minutes of dispatch it did no
@@ -2366,6 +2472,10 @@ Options:
   --place <where>    pick-worker(s): "local" (this machine), "box" (any of the run's boxes) or a box label.
                      When the run holds a t3-box-router lease, a pick without --place (or with box/auto) is
                      booked through \`box-router place\`; a specific label is honoured as already placed.
+                     In --direct mode, passing --place box|auto|<label> or --needs/--prefers with --base <branch>
+                     opts into box-router placement; release the booking via report --direct --model <p:m> --box-slot <slotId>.
+  --base <branch>    pick-worker(s) --direct: pushed base branch for remote checkout (required for direct box placement)
+  --branch <name>    pick-worker --direct: optional worker branch name for a single remote placement
 
 Boxes: the swarm doesn't start, stop or configure them. The Coordinator gets a run's boxes from the user's own
 box skill, asks T3 what each can run (orchestrator_capabilities, t3_project_list), and registers them:
@@ -2396,12 +2506,13 @@ load then; prefer Mode 1 or solo.
     return;
   }
 
-  // Direct work can share a checkout with a live run. A slot-based report would
-  // release a wave entry even without a run ID, so only accept model reports.
+  // Direct work can share a checkout with a live run. A --slot report would
+  // release a wave entry even without a run ID, so only accept model reports (plus optional --box-slot for direct router bookings).
   if (flags.direct && (!["pick-worker", "pick-workers", "report"].includes(cmd)
-      || flags.run || flags.stream || flags.slot || flags["box-slot"] || flags.batch
-      || (cmd === "report" && positional.length !== 1))) {
-    out({ ok: false, error: "--direct accepts unscoped worker picks and single reports by --model only." }, 1);
+      || flags.run || flags.stream || flags.slot || flags.batch
+      || (cmd === "report" && positional.length !== 1)
+      || (cmd !== "report" && flags["box-slot"]))) {
+    out({ ok: false, error: "--direct accepts unscoped worker picks and single reports by --model (with optional --box-slot) only." }, 1);
     return;
   }
 
@@ -3843,6 +3954,8 @@ ${completionChecklist}
         place: typeof flags.place === "string" ? flags.place : null,
         needs: typeof flags.needs === "string" ? flags.needs : null,
         prefers: typeof flags.prefers === "string" ? flags.prefers : null,
+        base: typeof flags.base === "string" ? flags.base : null,
+        branch: typeof flags.branch === "string" ? flags.branch : null,
         readOnly: flags["read-only"] === true,
         forceWave: flags["force-wave"] === true,
         strict: flags.strict === true,
@@ -4416,6 +4529,7 @@ async function executeSingleReport(config, { model: rawModel, outcome: rawOutcom
   const quotaPlan = outcome === "quota" ? planQuotaCooldown(config, { provider, model, id, untilMs: reset.untilMs }) : null;
 
   if (outcome === "unavailable") {
+    let directReleased = null;
     const res = await withHealth((health) => {
       const at = new Date().toISOString();
       const why = reason || "T3 refused the dispatch: the provider doesn't advertise this model";
@@ -4424,6 +4538,7 @@ async function executeSingleReport(config, { model: rawModel, outcome: rawOutcom
       const prev = health.unavailable[id];
       health.unavailable[id] = { at, reason: why, count: (prev?.count || 0) + 1, firstAt: prev?.firstAt || at };
       const released = releaseWave(health, { run: runId, stream, slot, model: id });
+      if (!runId && !slot && boxSlot) directReleased = releaseDirectSlot(health, boxSlot);
       appendHistory(HISTORY_PATH, { at, model: id, outcome, ...(runId ? { run: runId } : {}), ...(stream ? { stream } : {}), ...(slot ? { slot } : {}), reason: why });
       const payload = {
         ok: true,
@@ -4438,18 +4553,21 @@ async function executeSingleReport(config, { model: rawModel, outcome: rawOutcom
     });
     if (res.ok) {
       await markWorker(runId, slot, { reportedAt: new Date().toISOString(), outcome });
-      const rInfo = releaseRouterForReport(res.waveReleased, { outcome, boxSlot, boxOutcome, minCooldown, noRouterDone });
+      const routerTarget = res.waveReleased || directReleased;
+      const rInfo = releaseRouterForReport(routerTarget, { outcome, boxSlot, boxOutcome, minCooldown, noRouterDone });
       if (rInfo.routerReleased) res.routerReleased = rInfo.routerReleased;
-      else if (res.waveReleased?.via === "t3-box-router") res.release = `box-router done --slot ${res.waveReleased.id} --outcome failed`;
+      else if (routerTarget?.via === "t3-box-router" || boxSlot) res.release = `box-router done --slot ${boxSlot || routerTarget.id} --outcome failed`;
     }
     return res;
   }
 
+  let directReleased = null;
   const res = await withHealth(async (health) => {
     const at = new Date().toISOString();
     const priorOutcome = health.outcomes[id] ? { ...health.outcomes[id] } : null;
     health.outcomes[id] = applyOutcome(health.outcomes[id], outcome, at);
     const released = releaseWave(health, { run: runId, stream, slot, model: id });
+    if (!runId && !slot && boxSlot) directReleased = releaseDirectSlot(health, boxSlot);
     const payload = { ok: true, model: id, outcome, stats: health.outcomes[id] };
     const decay = decayFactor(health.outcomes[id]);
     if (decay.factor < 1) payload.outcomeDecay = decay;
@@ -4476,7 +4594,7 @@ async function executeSingleReport(config, { model: rawModel, outcome: rawOutcom
   });
   if (res.ok) {
     await markWorker(runId, slot, { reportedAt: new Date().toISOString(), outcome });
-    const rInfo = releaseRouterForReport(res.waveReleased, { outcome, boxSlot, boxOutcome, minCooldown, noRouterDone });
+    const rInfo = releaseRouterForReport(res.waveReleased || directReleased, { outcome, boxSlot, boxOutcome, minCooldown, noRouterDone });
     Object.assign(res, rInfo);
   }
   return res;
