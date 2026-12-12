@@ -833,6 +833,7 @@ function buildTarget(config, entry, depth) {
 
 // Flags that never take a value, so `--force-wave fast:low` keeps fast:low as a positional.
 const BOOLEAN_FLAGS = new Set([
+  "direct",
   "force-wave",
   "read-only",
   "force",
@@ -1633,6 +1634,7 @@ function readLease(runId) {
 let runMemo;
 let branchStreamMemo = null;
 function currentRun() {
+  if (cliFlags.direct) return null;
   if (typeof cliFlags.run === "string") return cliFlags.run;
   if (runMemo !== undefined) return runMemo;
   runMemo = null;
@@ -2352,6 +2354,7 @@ Options:
   --config <path>    Override config path (default: ~/.t3/swarm/config.json)
   --avoid <b1,b2>    Scale these buckets by weights.leadBucketMultiplier (default 0.5)
   --exclude <k1,k2>  Skip these for this pick (same key forms as cooldowns, e.g. claudeAgent:claude-fable-5-2)
+  --direct           Pick or report without inheriting a run from the Git branch (report by model only)
   --force-wave       Bypass the wave cap (the ledger's maxParallel, counted across calls until each pick is reported)
   --read-only        pick-worker(s): a review/research task (forwarded to box-router place when it supports it)
   --reason "..."     Optional note when setting a cooldown
@@ -2390,6 +2393,15 @@ load then; prefer Mode 1 or solo.
 
   if (!KNOWN_COMMANDS.has(cmd)) {
     out({ ok: false, error: `Unknown command "${cmd}". Run with --help.` }, 1);
+    return;
+  }
+
+  // Direct work can share a checkout with a live run. A slot-based report would
+  // release a wave entry even without a run ID, so only accept model reports.
+  if (flags.direct && (!["pick-worker", "pick-workers", "report"].includes(cmd)
+      || flags.run || flags.stream || flags.slot || flags["box-slot"] || flags.batch
+      || (cmd === "report" && positional.length !== 1))) {
+    out({ ok: false, error: "--direct accepts unscoped worker picks and single reports by --model only." }, 1);
     return;
   }
 

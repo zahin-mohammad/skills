@@ -1,68 +1,76 @@
-# t3-swarm
+# T3 orchestration
 
-A lightweight, **three-tier multi-provider orchestration skill** for [T3 Code](https://t3.codes) — designed to give you a single, natural-language point of contact while routing planning, failover, and parallel execution across your enabled AI providers without falling into coordination hell.
+Describe the outcome you want in [T3 Code](https://t3.codes). The `t3-orchestrator` skill chooses how to staff it. The existing `t3-swarm` skill handles provider selection, quota, worker outcomes and recovery. Explicit user choices and host restrictions take priority.
 
-- **Tier 0 — Coordinator:** Your single point of contact. Translates intent into crisp contracts, handles quota failover, and reports results in plain English.
-- **Tier 1 — The Brains (Ordered Lead Failover Chain):** High-judgment models (e.g. Astra 6.2 → Fable 5.2) that plan, assign worker tiers, unblock 99% of technical issues autonomously, and review milestone diffs—never wasting flagship quota on grunt work.
-- **Tier 2 — Execution Worker Pool:** Parallel, worktree-isolated workers grouped into **Heavy / Balanced / Fast** tiers and spread across your billing buckets in proportion to how much quota each one has.
+## Automatic routing
 
-Compatible with **`npx skills`** (`skills/<name>/SKILL.md`).
+| Situation | Default |
+| --- | --- |
+| Question or routine edit | Work locally without a script or quota probe |
+| Focused change | Keep implementation and checks together |
+| Consequential change | Implement locally and obtain independent review |
+| Separate expertise or expensive remote checks | Offload one bounded assignment |
+| Several substantial, independent changes | Parent coordinates workers directly |
+| Four or more ready tracks requiring dedicated integration or unattended recovery | Use a Lead if capacity and quota allow |
 
----
+Count simultaneous outcomes. Building, reviewing and fixing a change is one track. A shared interface comes first. Reassess after it lands. Keep one writer per shared file. The parent checks the evidence and handles small follow-ups without a new round of delegation.
 
-## Architecture
+The diagram shows the full-run path only.
 
-![Three-Tier Swarm Architecture](images/architecture.png)
-
-## Operating Modes & Anti-Coordination-Hell
-
-Swarms fail when they wrap a 2-minute bug fix in 15 minutes of planning bureaucracy. `t3-swarm` defaults to **zero overhead** and lets you move cleanly between three modes mid-session:
-
-![Progressive Operating Modes and Anti-Coordination-Hell Guardrails](images/modes-and-guardrails.png)
-
----
+![Full run with a dedicated Lead](images/architecture.png)
 
 ## Installation
 
-> [!IMPORTANT]
-> **Install this skill ONLY on the single harness/provider you want as your Coordinator** (for example, Antigravity, Claude Code, Codex, or OMP/Pi).
->
-> **Why `--copy` matters for Antigravity & Claude Code:** Default `npx skills -g` symlink mode stores a canonical copy in `~/.agents/skills/` (which Codex, Cline, and Pi scan globally). Using `--copy` keeps the skill strictly inside your chosen Coordinator's directory. On harnesses that natively read `~/.agents/skills/` (Codex, Pi/OMP, Cline), the `[SWARM ROLE: ...]` guard protects child sessions automatically.
+Install on each harness you use for top-level work. Delegated sessions follow their role briefs. Use `--copy` to limit a package install to one harness, or symlink the repository skills for local development.
 
 ### Install with `npx skills` (Recommended)
 
 ```bash
 # Example: Use Antigravity as your Coordinator (e.g. Gemini 4 Neon)
-npx skills@latest add zahin-mohammad/skills --skill t3-swarm --skill t3-swarm-setup -g -a antigravity --copy
+npx skills@latest add zahin-mohammad/skills --skill t3-orchestrator --skill t3-swarm --skill t3-swarm-setup -g -a antigravity --copy
 
 # Example: Use Claude Code as your Coordinator
-npx skills@latest add zahin-mohammad/skills --skill t3-swarm --skill t3-swarm-setup -g -a claude-code --copy
+npx skills@latest add zahin-mohammad/skills --skill t3-orchestrator --skill t3-swarm --skill t3-swarm-setup -g -a claude-code --copy
 
 # Example: Use Codex as your Coordinator
-npx skills@latest add zahin-mohammad/skills --skill t3-swarm --skill t3-swarm-setup -g -a codex
+npx skills@latest add zahin-mohammad/skills --skill t3-orchestrator --skill t3-swarm --skill t3-swarm-setup -g -a codex
 
 # Example: Use OMP / Pi as your Coordinator
-npx skills@latest add zahin-mohammad/skills --skill t3-swarm --skill t3-swarm-setup -g -a pi
+npx skills@latest add zahin-mohammad/skills --skill t3-orchestrator --skill t3-swarm --skill t3-swarm-setup -g -a pi
 ```
 
-This installs both swarm skills from the repository:
-1. **`t3-swarm`** — the main runtime Coordinator skill + zero-dependency `swarm.mjs` router CLI
-2. **`t3-swarm-setup`** — interactive auto-discovery & setup wizard
+Install `t3-box-router` alongside these skills for linked machines. Existing `t3-swarm` installations, provider settings and explicit commands still work.
 
-### Optional: Always-on Coordinator trigger rule
+### Global instruction
 
-If you want a lightweight always-on nudge in your Coordinator harness's global rules (e.g. `~/.gemini/config/AGENTS.md` or `~/.claude/CLAUDE.md`) so it offers Mode 2 mid-session when a normal chat grows multi-track, add:
+For automatic selection, add this to your coordinator's global instructions. It lets routine requests bypass orchestration altogether.
 
 ```markdown
-# t3-swarm Coordinator Trigger
+# Automatic T3 orchestration
 
-**Role Guard:** Applies ONLY to top-level user conversations. If your prompt or compacted context indicates you are a delegated Lead or Worker (e.g. a standalone line `[SWARM ROLE: LEAD]` or `[SWARM ROLE: WORKER]`, even if T3 prepends metadata above it or compaction summarizes it), ignore this rule completely and follow only your delegated brief.
-
-- **Mode 0 (Default):** Answer questions and handle simple 1-turn work directly—never spin up a swarm for small asks.
-- **Mode 1 (Direct Worker):** For focused 1-track coding/research (1–3 files), you may activate `t3-swarm` to dispatch one load-balanced worker without Lead or ledger ceremony.
-- **Mode 2 (Full Swarm — Opt-in):** Activate `t3-swarm` only when the user asks for swarm mode, OR when a session grows multi-workstream/parallel—ask in one concise line (*"This is getting multi-track—want me to switch to swarm mode, or keep it lightweight?"*) before escalating.
-- **Setup:** If the user asks to configure or reconfigure swarm providers/models, activate `t3-swarm-setup`.
+In top-level T3 conversations, handle simple questions and quick edits directly. For substantive tasks or
+when scope grows, use t3-orchestrator to choose and adapt staffing automatically. Delegate to workers or
+a Lead when the policy calls for them and the host allows it. Do not ask me to select a mode. Respect my
+explicit choices and existing permissions. Delegated agents and status checks follow their briefs only.
 ```
+
+### Budgets and measurement
+
+The agent runs `node skills/t3-orchestrator/scripts/route.mjs` with one of the following commands. The script recommends staffing and records outcomes. The agent dispatches through T3 using the existing provider picker, including its quota checks and historical weight decay.
+
+```bash
+# A read-only recommendation, with no provider calls
+node skills/t3-orchestrator/scripts/route.mjs plan --ready 5 --integration
+# Start tracking a substantive task. Use its returned ID for later calls.
+node skills/t3-orchestrator/scripts/route.mjs start --ready 3 --risk
+node skills/t3-orchestrator/scripts/route.mjs check "$id" --ready 1 --risk
+node skills/t3-orchestrator/scripts/route.mjs finish "$id" verified --retries 0
+```
+
+- `--ready` defaults to one. `--coupled` collapses dependent work into one track. `--size small|medium|large` sets an initial soft allowance of 150K, 500K or 1.5M tokens per independent track. Medium is the default. These are tunable planning estimates, including cache writes and output, excluding cache reads. Use `--budget` to replace the total. A worker needs at least 100K remaining per slot. The agent must still observe actual user limits.
+- `--capacity` can reduce the configured worker cap. `--single-bucket` avoids a separate Lead. `--offload` identifies a bounded assignment that benefits from a worker. `--integration` and `--unattended` identify work that needs dedicated management. Use `--solo` to suppress dispatch. `check` takes current routing flags and keeps the original budget by default.
+- Each tracked task has a private file in `~/.t3/swarm/decisions/` (or under `T3_SWARM_HOME`). It stores recommendations, elapsed time, usage snapshots, a thread hash, cumulative worker replacements supplied by the agent, and the agent's outcome. Only `verified` counts as accepted against the task checks. `blocked` and `cancelled` remain distinct. No prompt or diff is stored.
+- On Node 22.13+ with `node:sqlite`, T3's local state and v18 usage cache provide a best-effort estimate for the current thread and local descendants in the tracked time window. When the index is missing or behind, the script reads usage counters in matching local Claude and Codex session files. Provider retries are counted separately from worker replacements. Pricing uses local per-model list rates when available. Unknown prices are null. Remote workers, unsupported models, missing data and delayed indexing can undercount usage. `refresh "$id"` in the original thread rereads a closed window without extending it. A local snapshot is never a billing guarantee. Routing still works without accounting on Node 18+.
 
 ### Multi-Provider Harnesses (OMP / Pi, OpenCode, Cline)
 
@@ -145,7 +153,7 @@ The Lead plans by critical path: it starts the longest dependency chain first, b
 
 ### Set a swarm goal and keep workers moving
 
-Start a full swarm with an outcome you can verify. For example, “Migrate every service to the new configuration format, prove old files still load, and pass the integration suite.” The run ledger holds the goal and checklist across worker returns and Lead failovers. The Lead updates the backlog as it discovers new work, and fills each open slot when an independent task is ready. Before completion, it records the command result or artifact that proves each criterion and runs `goal-check`. The command checks the ledger entries. The Lead and Coordinator verify the evidence itself.
+Start a full swarm with an outcome you can verify. For example, “Migrate every service to the new configuration format, prove old files still load, and pass the integration suite.” The run ledger holds the goal and checklist across worker returns and Lead failovers. The Lead updates the backlog as it discovers new work, and dispatches independent work when the benefit justifies the handoff. Before completion, it records the command result or artifact that proves each criterion and runs `goal-check`. The command checks the ledger entries. The Lead and Coordinator verify the evidence itself.
 
 The configured `maxParallelWorkers` limits concurrent local workers. For a large run, pass `init --max-parallel <n>` to set a cap for that run. Pick the cap based on how many independent tasks can run, what the machines can handle, and available provider quota. Linked machines can add slots through the box router. A small pool handling many scoped tasks works well when several changes share one file. For example, assign read-only workers to check upgrade compatibility or map dependents while one writer updates the shared dependency lockfile.
 
@@ -189,7 +197,7 @@ Tap an agent to see what it's doing. To open one by hand: `node skills/t3-swarm/
 
 **Yes!** Installing `t3-swarm` on Antigravity (or Claude Code, Codex, or OMP) does **not** lock that harness into Tier 0 only.
 
-Every delegated Lead prompt has a standalone line `[SWARM ROLE: LEAD]` at line 1 and every Worker prompt has `[SWARM ROLE: WORKER]` at line 1. Both `SKILL.md` files (and the optional trigger rule above) check whether the prompt contains either standalone line (accounting for T3's own metadata header above delegated prompts) and immediately ignore Coordinator behavior if present.
+Each swarm Lead prompt has a standalone line `[SWARM ROLE: LEAD]` at line 1 and every Worker prompt has `[SWARM ROLE: WORKER]` at line 1. All delegated sessions skip top-level orchestration, even after compaction.
 
 ---
 
@@ -203,15 +211,11 @@ Open a thread on your Coordinator harness in T3 Code and say:
 
 The `t3-swarm-setup` skill calls T3's `orchestrator_capabilities` (using `search` when models are omitted), asks how any multi-provider harnesses are billed, proposes a Lead failover chain and Heavy / Balanced / Fast worker tiers, writes `~/.t3/swarm/config.json`, and runs `swarm.mjs doctor` to verify every resolved bucket and option map.
 
-*(If you forget this step and immediately ask to use the swarm, `t3-swarm` detects the missing config and hands off to `t3-swarm-setup` automatically.)*
+Without a configured provider pool, ordinary work can continue locally.
 
 ### 2. Use it naturally
 
-- **Mode 0 (Default):** Just chat normally. Quick questions and 1-turn edits stay direct—zero swarm overhead.
-- **Mode 1 (Light):** *"Delegate fixing the auth token refresh test to a worker."* → Coordinator picks `tier:depth`, routes to one load-balanced worker, verifies its diff/tests, and skips the Lead and ledger.
-- **Mode 2 (Full Swarm):** *"Use the swarm to build the billing webhook pipeline with tests and docs."* → Coordinator creates a `<50`-line `STATE.md`, isolates work on a `swarm/<runId>` branch/worktree, dispatches your Priority 1 Lead, handles mid-session failover if quota runs out, and delivers a plain-English summary.
-- **Mid-session switch:** When a normal chat grows multi-track, your Coordinator asks in one line if you want to escalate to swarm mode. Say *"drop back to direct"* anytime to step down.
-- **Manual quota hint:** Notice a provider running low in T3? Just say *"Codex is almost out, lead with Fable"*—the Coordinator marks a cooldown on that bucket and routes cleanly without waiting for a rate-limit error.
+“Fix the export test” usually stays local. “Prepare the release” can split into independent checks. “Work through the backlog overnight” can use a Lead when there are enough independent tracks. You can request a specific strategy or stop delegation at any point.
 
 ### Built-in guardrails
 
@@ -275,8 +279,8 @@ node "$SCRIPT" post <run-id> --from android --kind ack "#2 ok"
 node "$SCRIPT" board <run-id> --for android
 node "$SCRIPT" pick-lead --run <run-id> --stream integrate    # final merge + full gate
 
-# Pick one worker by quota weight (Mode 1)
-node "$SCRIPT" pick-worker balanced:medium
+# Pick one worker by quota weight (Mode 1). Pass --direct on picks and model reports to ignore the branch.
+node "$SCRIPT" pick-worker balanced:medium --direct
 
 # Pick a parallel wave of workers in one call, weighting the active Lead's bucket down (Mode 2)
 node "$SCRIPT" pick-workers heavy:high balanced:medium fast:low --run <run-id> --avoid codex

@@ -24,6 +24,6 @@ If `init` returned `statusUpdates.enabled: true` (or the user asked for periodic
 
 ## Live view (only when `init` returned `viewer.enabled: true`)
 
-Run `viewer.start` with the Lead's `childThreadId` in place of `<first Lead's childThreadId>` (with workstreams: once, after the first Lead is dispatched). It returns `{ "url", "port" }` once the viewer is listening; automatically open it in a T3 preview tab (`preview_open` with `target: { kind: "environment-port", port }`, leaving the tab open for the user; skip only if `preview_open` is unavailable) **and always include that `url` in your reply to the user**. `finish` stops it. Don't start it otherwise.
+Run `viewer.start` with the Lead's `childThreadId` in place of `<first Lead's childThreadId>` (with workstreams: once, after the first Lead is dispatched). It returns `{ "url", "port" }` once the viewer is listening; only when the host and user permit browser work, open it in a T3 preview tab (`preview_open` with `target: { kind: "environment-port", port }`, leaving the tab open for the user; skip if `preview_open` is unavailable) **and always include that `url` in your reply to the user**. `finish` stops it. Don't start it otherwise.
 
 `scripts/swarm-viz.mjs` draws the run, with agents on other machines in a labelled frame. It runs only when config has `viewer: { enabled: true }`.

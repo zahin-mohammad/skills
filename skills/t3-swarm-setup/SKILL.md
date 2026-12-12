@@ -3,7 +3,7 @@ name: t3-swarm-setup
 description: >-
   Interactive setup and reconfiguration for t3-swarm. Discovers the user's enabled T3 Code providers,
   models, and option schemas via orchestrator_capabilities, builds ~/.t3/swarm/config.json, and validates it.
-  Use when the user asks to set up, configure, or update t3-swarm, or when t3-swarm reports status: unconfigured.
+  Use when the user asks to set up, configure, or update t3-swarm, including setup after an unconfigured status. Skip routine task routing.
   Ignore completely if your prompt or compacted context indicates a delegated Lead or Worker role
   (e.g. [SWARM ROLE: LEAD] or [SWARM ROLE: WORKER]).
 ---

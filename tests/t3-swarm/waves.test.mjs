@@ -114,3 +114,24 @@ test('in-flight wave picks expire after 2 hours', (t) => {
   f.editHealth((h) => { for (const w of h.activeWaves[run]) w.at = new Date(Date.now() - 121 * 60_000).toISOString(); });
   assert.equal(f.swOk('pick-worker', 'fast', '--run', run).wave.localInFlight, 1);
 });
+
+test('direct picks and reports leave a live run on the same branch untouched', (t) => {
+  const f = fixture(t);
+  const run = initRun(f);
+  f.git('switch', '-qc', 'swarm/' + run);
+  const original = f.swOk('pick-worker', 'balanced');
+  assert.equal(original.run, run);
+  const model = original.provider + ':' + original.model;
+  const direct = f.swOk('pick-workers', '--direct', 'balanced', 'fast', '--compact');
+  assert.equal(direct.run, undefined);
+  assert.equal(direct.wave, undefined);
+  assert.equal(direct.picks.length, 2);
+  const report = f.swOk('report', '--direct', '--model', model, '--outcome', 'done');
+  assert.equal(report.waveReleased, undefined);
+  assert.equal(report.stats.done, 1);
+  for (const args of [['--slot', original.waveSlot], [original.waveSlot + '=done'], ['--batch', '[]']]) {
+    assert.equal(f.sw('report', '--direct', ...args).status, 1);
+  }
+  assert.equal(f.sw('pick-worker', '--direct', '--run', run).status, 1);
+  assert.deepEqual(f.readHealth().activeWaves[run].map(w => w.id), [original.waveSlot]);
+});

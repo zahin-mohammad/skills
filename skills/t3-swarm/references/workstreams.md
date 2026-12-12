@@ -1,6 +1,6 @@
 # Mode 2 with several Leads (workstreams)
 
-One feature often has independent tracks: iOS, Android and web; or game, store listing and website. Give each its own Lead so they run in parallel, and let the Leads coordinate on the run's **board** so their work doesn't overlap.
+One feature often has independent tracks: iOS, Android and web; or game, store listing and website. Prefer direct workers for independent tracks. Reserve several Leads for streams that each need sustained integration and recovery. Coordinate them through the run's **board**.
 
 **Split only when** the tracks can start at once (none needs another's output first), each is big enough for its own waves, and what they share can be written down as contracts (API shapes, data/save formats, string keys, events, flags). Otherwise keep one Lead. At most 4 workstreams. If `pick-lead` returns `singleBucket: true`, every Lead and worker would drain one quota: don't split (see SKILL.md *Quota Weights*).
 
