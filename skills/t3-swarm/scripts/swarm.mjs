@@ -602,6 +602,23 @@ function avoidMultiplier(config) {
   return typeof m === "number" && m >= 0 ? m : 0.5;
 }
 
+function bucketSessionCap(config, bucket) {
+  const w = weightsCfg(config);
+  const byBucket = w.maxSessionsByBucket;
+  if (byBucket && typeof byBucket === "object" && !Array.isArray(byBucket)) {
+    const specific = byBucket[bucket];
+    if (Number.isInteger(specific) && specific >= 1) return specific;
+  }
+  return Number.isInteger(w.maxSessionsPerBucket) && w.maxSessionsPerBucket >= 1 ? w.maxSessionsPerBucket : null;
+}
+
+function hasSessionCaps(config) {
+  const w = weightsCfg(config);
+  if (Number.isInteger(w.maxSessionsPerBucket) && w.maxSessionsPerBucket >= 1) return true;
+  const byBucket = w.maxSessionsByBucket;
+  return Boolean(byBucket && typeof byBucket === "object" && !Array.isArray(byBucket) && Object.keys(byBucket).length > 0);
+}
+
 /**
  * Smooth weighted round-robin (the nginx algorithm). Every positive-weight candidate gains its weight in
  * credit, the highest credit wins and pays back the round's total. Ties go to the lowest `tieKey(c)` (e.g.
@@ -1229,6 +1246,22 @@ function validateWeights(config, errors, warnings) {
   if (cap !== undefined && !(Number.isInteger(cap) && cap >= 1)) {
     errors.push("weights.maxSessionsPerBucket must be an integer >= 1.");
   }
+  if (w.maxSessionsByBucket !== undefined) {
+    if (!w.maxSessionsByBucket || typeof w.maxSessionsByBucket !== "object" || Array.isArray(w.maxSessionsByBucket)) {
+      errors.push("`weights.maxSessionsByBucket` must be an object of bucket -> integer >= 1.");
+    } else {
+      for (const [key, val] of Object.entries(w.maxSessionsByBucket)) {
+        if (!(Number.isInteger(val) && val >= 1)) {
+          errors.push(`weights.maxSessionsByBucket.${key} must be an integer >= 1.`);
+        }
+        if (!known.has(key)) {
+          errors.push(
+            `weights.maxSessionsByBucket.${key} matches no configured bucket or provider (${[...known].join(", ")}); a typo here silently leaves that bucket uncapped.`
+          );
+        }
+      }
+    }
+  }
   if (w.leadSelection === "weighted") {
     const leads = (config.leads || []).filter((l) => l?.provider && l?.model);
     if (leads.length > 0 && leads.every((l) => baseWeight(config, l) === 0)) {
@@ -1375,12 +1408,14 @@ async function selectOneWorker(config, health, tier, depth, avoidSet, excludeSet
   const isAvoided = (c) => c.avoided;
 
   // Optional soft cap on live sessions per bucket in one wave (the avoided Lead/Coordinator session counts).
-  const cap = weightsCfg(config).maxSessionsPerBucket;
   let candidates = eligible;
   let capRelaxed = false;
-  if (Number.isInteger(cap) && cap > 0) {
+  if (hasSessionCaps(config)) {
     const sessions = (c) => (batchCounts?.get(c.bucket) || 0) + (isAvoided(c) ? 1 : 0);
-    const underCap = eligible.filter((c) => sessions(c) < cap);
+    const underCap = eligible.filter((c) => {
+      const cCap = bucketSessionCap(config, c.bucket);
+      return !cCap || sessions(c) < cCap;
+    });
     if (underCap.length > 0) candidates = underCap;
     else capRelaxed = true;
   }
@@ -1890,7 +1925,7 @@ async function pickWave(config, health, specs, opts) {
   const base = delegate ? integrationBranchOf(run, stream) : optBase;
   const active = health.activeWaves[waveKey] || [];
   const batchCounts = new Map();
-  if (weightsCfg(config).maxSessionsPerBucket && active.length) {
+  if (hasSessionCaps(config) && active.length) {
     const configuredBuckets = new Map(configuredEntries(config).map(({ entry }) => [entryId(entry), getBucket(config, entry)]));
     for (const worker of active) {
       const bucket = worker.bucket || configuredBuckets.get(worker.model);
@@ -2490,7 +2525,7 @@ return the command that starts the live view (scripts/swarm-viz.mjs) for the run
 
 Weights (config "weights"): buckets {bucket: n} sets each quota bucket's share of work (default 1; 0 =
 only when nothing else is available); a per-entry "weight" overrides one model in one tier.
-leadSelection "priority" (default) | "weighted"; leadBucketMultiplier (default 0.5); maxSessionsPerBucket.
+leadSelection "priority" (default) | "weighted"; leadBucketMultiplier (default 0.5); maxSessionsPerBucket / maxSessionsByBucket.
 A worker reported blocked twice in a row (or blocked on 30%+ of 3+ tasks) has its weight decayed (x0.5 per
 streak step up to x0.125, x0.25 for the rate; floor x0.1) until a done resets the streak.
 Status updates (config "statusUpdates"): optional { enabled: true, intervalMinutes: 30 } schedules T3
@@ -3404,6 +3439,10 @@ load then; prefer Mode 1 or solo.
       leadSelection: wc.leadSelection === "weighted" ? "weighted" : "priority",
       leadBucketMultiplier: avoidMultiplier(config),
       maxSessionsPerBucket: Number.isInteger(wc.maxSessionsPerBucket) ? wc.maxSessionsPerBucket : null,
+      maxSessionsByBucket:
+        wc.maxSessionsByBucket && typeof wc.maxSessionsByBucket === "object" && !Array.isArray(wc.maxSessionsByBucket) && Object.keys(wc.maxSessionsByBucket).length
+          ? wc.maxSessionsByBucket
+          : null,
     };
 
     out(

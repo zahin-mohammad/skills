@@ -160,3 +160,37 @@ test('--no-brief and --compact shrink pick-workers output dramatically', (t) => 
   assert.equal(compact.json.picks[0].candidates, undefined);
   assert.ok(compact.stdout.length < full.stdout.length / 2, `expected compact (${compact.stdout.length}B) < half of full (${full.stdout.length}B)`);
 });
+
+test('maxSessionsByBucket caps only named buckets without limiting uncapped cloud buckets', (t) => {
+  const f = fixture(t, {
+    config: (cfg) => {
+      cfg.providers.opencode = { bucket: 'local-gpu', depthOption: 'variant', depthMap: { low: 'low', medium: 'medium', high: 'high', deep: 'high' } };
+      cfg.workers.balanced = [
+        { provider: 'opencode', model: 'strata/qwen4' },
+        { provider: 'claudeAgent', model: 'claude-sonnet-5-5' },
+      ];
+      cfg.weights = {
+        buckets: { 'local-gpu': 100, claudeAgent: 10 },
+        maxSessionsByBucket: { 'local-gpu': 2 },
+      };
+    },
+  });
+
+  const doc = f.swOk('doctor');
+  assert.deepEqual(doc.selection.maxSessionsByBucket, { 'local-gpu': 2 });
+
+  const w = f.swOk('pick-workers', ...wave(5, 'balanced:medium'), '--force-wave');
+  const counts = {};
+  for (const p of w.picks) counts[p.bucket] = (counts[p.bucket] || 0) + 1;
+  assert.equal(counts['local-gpu'], 2, 'local-gpu must stop at its cap of 2');
+  assert.equal(counts.claudeAgent, 3, 'claudeAgent (Sonnet) must stay uncapped and take the remaining 3');
+
+  const fBad = fixture(t, {
+    config: (cfg) => {
+      cfg.weights.maxSessionsByBucket = { typoBucket: 2 };
+    },
+  });
+  const bad = fBad.sw('doctor');
+  assert.notEqual(bad.status, 0);
+  assert.ok(bad.json.errors.some((e) => e.includes('maxSessionsByBucket.typoBucket')));
+});
