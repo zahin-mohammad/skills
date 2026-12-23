@@ -92,9 +92,9 @@ test('a legacy O_EXCL lock file is honoured while live and fresh, broken when de
 test('concurrent swarm.mjs processes never lose a health.json update', async (t) => {
   const f = fixture(t);
   const n = 12;
-  const results = await Promise.all(Array.from({ length: n }, () => f.swAsync('report', '--model', 'claudeAgent:claude-sonnet-5-5', '--outcome', 'done')));
+  const results = await Promise.all(Array.from({ length: n }, () => f.swAsync('report', '--model', 'claudeAgent:claude-sonnet-5-6', '--outcome', 'done')));
   for (const r of results) assert.equal(r.status, 0, r.stdout);
-  assert.equal(f.readHealth().outcomes['claudeAgent:claude-sonnet-5-5'].done, n);
+  assert.equal(f.readHealth().outcomes['claudeAgent:claude-sonnet-5-6'].done, n);
   const history = fs.readFileSync(path.join(f.swarmHome, 'history.jsonl'), 'utf8').trim().split('\n');
   assert.equal(history.length, n);
   assert.equal(fs.existsSync(path.join(f.swarmHome, 'health.lock')), false);
@@ -102,7 +102,7 @@ test('concurrent swarm.mjs processes never lose a health.json update', async (t)
   // picks under contention keep SWRR exact: 33 single picks across processes = one full period
   const picks = await Promise.all(Array.from({ length: 33 }, () => f.swAsync('pick-worker', 'balanced')));
   const models = picks.map((p) => p.json.model).reduce((m, k) => ({ ...m, [k]: (m[k] || 0) + 1 }), {});
-  assert.deepEqual(models, { 'claude-sonnet-5-5': 20, 'gpt-6.1-terra': 10, 'gemini-4-argon': 2, 'cline-pass/glm-5.3': 1 });
+  assert.deepEqual(models, { 'claude-sonnet-5-6': 20, 'gpt-6.1-terra': 10, 'gemini-4-argon': 2, 'cline-pass/glm-5.3': 1 });
 });
 
 test('swarm.mjs waits for a live holder of health.lock instead of breaking it', async (t) => {

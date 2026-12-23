@@ -13,7 +13,7 @@ test('draft-config auto-generates a valid config from capabilities, preserves we
         canRunChildTask: true,
         models: [
           { id: 'claude-fable-5-2', options: [{ id: 'effort', values: ['low', 'medium', 'high', 'xhigh', 'max'] }] },
-          { id: 'claude-opus-5-5', options: [{ id: 'effort', values: ['low', 'medium', 'high', 'xhigh'] }] },
+          { id: 'claude-opus-5-6', options: [{ id: 'effort', values: ['low', 'medium', 'high', 'xhigh'] }] },
           { id: 'claude-haiku-5-5', options: [{ id: 'effort', values: ['low', 'medium', 'high'] }] },
         ],
       },

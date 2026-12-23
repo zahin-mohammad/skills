@@ -148,7 +148,7 @@ test('parseClaudeUsage: all-models and per-model weeks, reset phrases in the nam
   assert.equal(snap.groups[1].windows[0].resetAt, '2026-12-01T21:00:00.000Z'); // EST, UTC-5
   assert.ok(Math.abs(snap.groups[1].windows[0].remaining - 0.13) < 1e-9);
   assert.equal(exhaustion(snap, 'claude-fable-5-2', 0.02, now).group, 'Week (Fable)');
-  assert.equal(exhaustion(snap, 'claude-opus-5-5', 0.02, now), null);
+  assert.equal(exhaustion(snap, 'claude-opus-5-6', 0.02, now), null);
   assert.equal(parseClaudeReset('Jul 1 at 4pm (America/Toronto)', now), '2027-07-01T20:00:00.000Z'); // EDT, next year
   assert.equal(parseClaudeReset('9am (UTC)', now), '2026-11-30T09:00:00.000Z'); // already past today
   assert.equal(parseClaudeReset('soon', now), null);
@@ -162,7 +162,7 @@ test('codex and claude probes: one run each per TTL, exhausted limits block only
   f.setClaudeUsage(claudeUsageText({ fableUsed: 100, reset: claudeResetPhrase(20) }));
   const heavy = f.swOk('pick-worker', 'heavy');
   assert.ok(!heavy.candidates.some((c) => c.bucket === 'codex'));
-  assert.ok(heavy.candidates.some((c) => c.model === 'claude-opus-5-5'), 'the Fable cap leaves Opus alone');
+  assert.ok(heavy.candidates.some((c) => c.model === 'claude-opus-5-6'), 'the Fable cap leaves Opus alone');
   assert.match(heavy.usageBlocked.find((b) => b.model === 'gpt-6.2-sol').reason, /^usage:codex weekly 0%/);
   const lead = f.swOk('pick-lead');
   assert.notEqual(lead.target.model ?? lead.model, 'claude-fable-5-2');
@@ -193,9 +193,9 @@ test('codex and claude probes fail open', (t) => {
 
 test('a second quota error while the probe still shows headroom keeps the reported reset', (t) => {
   const f = fixture(t);
-  const first = f.swOk('report', '--model', 'claudeAgent:claude-sonnet-5-5', '--outcome', 'quota', '--reset', '2d');
+  const first = f.swOk('report', '--model', 'claudeAgent:claude-sonnet-5-6', '--outcome', 'quota', '--reset', '2d');
   assert.equal(first.usage.transient, true);
-  const second = f.swOk('report', '--model', 'claudeAgent:claude-sonnet-5-5', '--outcome', 'quota', '--reset', '2d');
+  const second = f.swOk('report', '--model', 'claudeAgent:claude-sonnet-5-6', '--outcome', 'quota', '--reset', '2d');
   assert.equal(second.usage.transient, false);
   assert.match(second.usage.note, /limit the probe doesn't list/);
   assert.ok(Date.parse(second.quotaRecorded.resetAt) - Date.now() > 47 * 3_600_000);

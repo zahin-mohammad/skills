@@ -251,7 +251,7 @@ test('box workers: the configured probe supplies file changes and live jobs; wit
   cfg.watchdog.boxProbe['box-1'] = [busy];
   fs.writeFileSync(f.configPath, JSON.stringify(cfg));
   fs.writeFileSync(path.join(f.runsDir, `${f.runId}.workers.json`), JSON.stringify({
-    workers: [{ slot: 'box11111', model: 'claudeAgent:claude-opus-5-5', environment: 'box-1', remote: true, via: 't3-box-router', pickedAt: ago(90), dispatchedAt: ago(90), branch: routerWorkerBranch(f.runId, 'box11111'), thread: 'thread-box' }],
+    workers: [{ slot: 'box11111', model: 'claudeAgent:claude-opus-5-6', environment: 'box-1', remote: true, via: 't3-box-router', pickedAt: ago(90), dispatchedAt: ago(90), branch: routerWorkerBranch(f.runId, 'box11111'), thread: 'thread-box' }],
     leadWatchdog: null,
   }));
   let w = f.swOk('watchdog', '--run', f.runId, '--no-fetch');

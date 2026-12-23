@@ -10,14 +10,14 @@ test('SWRR gives each bucket work in proportion to its weight over one period', 
   // balanced: claudeAgent 10, codex 5, antigravity 1, cline-pass 0.5 -> period of 33 picks
   const res = f.swOk('pick-workers', ...wave(33), '--force-wave');
   assert.deepEqual(count(res.picks), {
-    'claude-sonnet-5-5': 20,
+    'claude-sonnet-5-6': 20,
     'gpt-6.1-terra': 10,
     'gemini-4-argon': 2,
     'cline-pass/glm-5.3': 1,
   });
   // credits persist across calls: the next call continues the same rotation
   const next = f.swOk('pick-workers', ...wave(33), '--force-wave');
-  assert.equal(count(next.picks)['claude-sonnet-5-5'], 20);
+  assert.equal(count(next.picks)['claude-sonnet-5-6'], 20);
 });
 
 test('--avoid scales the avoided bucket by leadBucketMultiplier instead of excluding it', (t) => {
@@ -25,12 +25,12 @@ test('--avoid scales the avoided bucket by leadBucketMultiplier instead of exclu
   // claudeAgent 10 x 0.5 = 5: shares become 5/5/1/0.5 -> period of 23 picks
   const res = f.swOk('pick-workers', ...wave(23), '--force-wave', '--avoid', 'claudeAgent');
   assert.deepEqual(count(res.picks), {
-    'claude-sonnet-5-5': 10,
+    'claude-sonnet-5-6': 10,
     'gpt-6.1-terra': 10,
     'gemini-4-argon': 2,
     'cline-pass/glm-5.3': 1,
   });
-  const sonnet = res.picks.find((p) => p.model === 'claude-sonnet-5-5');
+  const sonnet = res.picks.find((p) => p.model === 'claude-sonnet-5-6');
   assert.equal(sonnet.onAvoidedBucket, true);
   assert.equal(sonnet.weight, 5);
 });
@@ -47,11 +47,11 @@ test('maxDepth caps keep a model out of deeper picks', (t) => {
 test('cooldown keys match provider:model, bare model, bucket and quoted globs', (t) => {
   const f = fixture(t);
   const glob = f.swOk('cooldown', 'claudeAgent:claude-*', '1h', '--broad');
-  assert.deepEqual(glob.affects.map((a) => a.model).sort(), ['claude-fable-5-2', 'claude-haiku-5-5', 'claude-opus-5-5', 'claude-sonnet-5-5']);
+  assert.deepEqual(glob.affects.map((a) => a.model).sort(), ['claude-fable-5-2', 'claude-haiku-5-5', 'claude-opus-5-6', 'claude-sonnet-5-6']);
   const bare = f.swOk('cooldown', 'gpt-6.1-terra', '30m');
   assert.deepEqual(bare.affects.map((a) => a.model), ['gpt-6.1-terra']);
   const pick = f.swOk('pick-worker', 'balanced');
-  assert.ok(!pick.candidates.some((c) => c.model === 'claude-sonnet-5-5' || c.model === 'gpt-6.1-terra'));
+  assert.ok(!pick.candidates.some((c) => c.model === 'claude-sonnet-5-6' || c.model === 'gpt-6.1-terra'));
   const bucket = f.swOk('cooldown', 'cline-pass', '2h');
   assert.deepEqual(bucket.affects.map((a) => a.model), ['cline-pass/glm-5.3']);
   assert.equal(f.swOk('pick-worker', 'balanced').model, 'gemini-4-argon');
@@ -117,7 +117,7 @@ test('a cooldown key that blocks several models needs --broad', (t) => {
 test('depth-cap exhaustion (balanced:high) falls back cleanly to heavy:high or balanced:medium unless --strict', (t) => {
   const f = fixture(t);
   // Cool down every high-capable balanced model (leaving only cline-pass/glm-5.3 which has maxDepth: medium)
-  f.swOk('cooldown', 'claudeAgent:claude-sonnet-5-5', '1h');
+  f.swOk('cooldown', 'claudeAgent:claude-sonnet-5-6', '1h');
   f.swOk('cooldown', 'codex:gpt-6.1-terra', '1h');
   f.swOk('cooldown', 'antigravity:gemini-4-argon', '1h');
 
@@ -135,7 +135,7 @@ test('depth-cap exhaustion (balanced:high) falls back cleanly to heavy:high or b
   assert.match(strict.json.error, /No eligible worker for balanced:high/);
 
   // If heavy is also unavailable, clamps depth to balanced:medium
-  f.swOk('cooldown', 'claudeAgent:claude-opus-5-5', '1h');
+  f.swOk('cooldown', 'claudeAgent:claude-opus-5-6', '1h');
   f.swOk('cooldown', 'codex:gpt-6.2-sol', '1h');
   f.swOk('cooldown', 'antigravity:gemini-4-neon', '1h');
   const clamped = f.swOk('pick-worker', 'balanced:high');
@@ -167,7 +167,7 @@ test('maxSessionsByBucket caps only named buckets without limiting uncapped clou
       cfg.providers.opencode = { bucket: 'local-gpu', depthOption: 'variant', depthMap: { low: 'low', medium: 'medium', high: 'high', deep: 'high' } };
       cfg.workers.balanced = [
         { provider: 'opencode', model: 'strata/qwen4' },
-        { provider: 'claudeAgent', model: 'claude-sonnet-5-5' },
+        { provider: 'claudeAgent', model: 'claude-sonnet-5-6' },
       ];
       cfg.weights = {
         buckets: { 'local-gpu': 100, claudeAgent: 10 },

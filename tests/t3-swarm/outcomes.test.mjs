@@ -5,7 +5,7 @@ import path from 'node:path';
 import { fixture } from './helpers.mjs';
 import { applyOutcome, decayFactor, decayTable } from '../../skills/t3-swarm/scripts/swarm-outcomes.mjs';
 
-const SONNET = 'claudeAgent:claude-sonnet-5-5';
+const SONNET = 'claudeAgent:claude-sonnet-5-6';
 
 test('decayFactor: streaks of 2+ blocked halve per step up to 3, block rate >= 30% gives 0.25, floor 0.1', () => {
   let r = null;
@@ -63,14 +63,14 @@ test('report records outcomes in health.json and history.jsonl (mode 600)', (t) 
 test('consecutive BLOCKED outcomes decay a worker\'s weight; DONE resets the streak', (t) => {
   const f = fixture(t);
   const before = f.swOk('pick-worker', 'balanced');
-  assert.equal(before.candidates.find((c) => c.model === 'claude-sonnet-5-5').weight, 10);
+  assert.equal(before.candidates.find((c) => c.model === 'claude-sonnet-5-6').weight, 10);
 
   f.swOk('report', '--model', SONNET, '--outcome', 'blocked');
   const two = f.swOk('report', '--model', SONNET, '--outcome', 'blocked');
   assert.equal(two.outcomeDecay.factor, 0.25);
 
   const after = f.swOk('pick-worker', 'balanced');
-  const sonnet = after.candidates.find((c) => c.model === 'claude-sonnet-5-5');
+  const sonnet = after.candidates.find((c) => c.model === 'claude-sonnet-5-6');
   assert.equal(sonnet.weight, 2.5);
   assert.equal(sonnet.decay, 0.25);
   assert.equal(after.outcomeDecay[SONNET].factor, 0.25);
@@ -78,13 +78,13 @@ test('consecutive BLOCKED outcomes decay a worker\'s weight; DONE resets the str
 
   // a decayed model gets proportionally less work: 2.5 / (2.5 + 5 + 1 + 0.5)
   const wave = f.swOk('pick-workers', ...Array(18).fill('balanced'), '--force-wave');
-  const sonnetPicks = wave.picks.filter((p) => p.model === 'claude-sonnet-5-5').length;
+  const sonnetPicks = wave.picks.filter((p) => p.model === 'claude-sonnet-5-6').length;
   assert.ok(sonnetPicks >= 4 && sonnetPicks <= 6, `sonnet got ${sonnetPicks} of 18`);
 
   const done = f.swOk('report', '--model', SONNET, '--outcome', 'done');
   assert.equal(done.stats.streakBlocked, 0);
   assert.equal(done.outcomeDecay, undefined);
-  assert.equal(f.swOk('pick-worker', 'balanced').candidates.find((c) => c.model === 'claude-sonnet-5-5').weight, 10);
+  assert.equal(f.swOk('pick-worker', 'balanced').candidates.find((c) => c.model === 'claude-sonnet-5-6').weight, 10);
 });
 
 test('clear-outcomes resets one model or all of them', (t) => {

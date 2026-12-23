@@ -31,7 +31,7 @@ test('failover away from a sticky Lead records failoverFrom and why (cooldown, -
   assert.equal(f.readHealth().leadPicks[run].failoverFrom, 'codex:gpt-6.2-astra');
 
   const excluded = f.swOk('pick-lead', '--run', run, '--exclude', 'claudeAgent:claude-fable-5-2');
-  assert.equal(leadId(excluded), 'claudeAgent:claude-opus-5-5');
+  assert.equal(leadId(excluded), 'claudeAgent:claude-opus-5-6');
   assert.equal(excluded.failoverFrom, 'claudeAgent:claude-fable-5-2');
   assert.equal(excluded.failoverReason, 'excluded');
 });
@@ -155,10 +155,10 @@ test('checkQuota hook failures fail open but are reported, never silent', (t) =>
   const broken = f.swOk('pick-worker', 'balanced');
   assert.ok(broken.hookWarnings.some((w) => /failed to load/.test(w)));
 
-  fs.writeFileSync(hooks, 'export async function checkQuota(p, m) { return m === "claude-sonnet-5-5" ? { available: false, reason: "hook says no" } : { available: true }; }\n');
+  fs.writeFileSync(hooks, 'export async function checkQuota(p, m) { return m === "claude-sonnet-5-6" ? { available: false, reason: "hook says no" } : { available: true }; }\n');
   const ok = f.swOk('pick-worker', 'balanced');
   assert.equal(ok.hookWarnings, undefined);
-  assert.ok(!ok.candidates.some((c) => c.model === 'claude-sonnet-5-5'));
+  assert.ok(!ok.candidates.some((c) => c.model === 'claude-sonnet-5-6'));
   assert.equal(f.swOk('doctor').hooksLoaded, true);
 });
 

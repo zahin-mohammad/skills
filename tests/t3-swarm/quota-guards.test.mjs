@@ -64,9 +64,9 @@ test('report --outcome unavailable (or blocked with a not-advertised reason) kee
     assert.notEqual(p.model, 'gemini-4-argon');
   }
   // A blocker that isn't about the model stays a plain blocked outcome.
-  const sdk = f.swOk('report', '--model', 'claudeAgent:claude-sonnet-5-5', '--outcome', 'blocked', '--reason', 'the Android SDK is not available on this box');
+  const sdk = f.swOk('report', '--model', 'claudeAgent:claude-sonnet-5-6', '--outcome', 'blocked', '--reason', 'the Android SDK is not available on this box');
   assert.equal(sdk.outcome, 'blocked');
-  assert.equal(f.readHealth().cooldowns['claudeAgent:claude-sonnet-5-5'], undefined);
+  assert.equal(f.readHealth().cooldowns['claudeAgent:claude-sonnet-5-6'], undefined);
   const again = f.swOk('report', '--model', 'antigravity:gemini-4-argon', '--outcome', 'unavailable');
   assert.match(again.next, /t3-swarm-setup/);
   const doc = f.swOk('doctor');
@@ -86,7 +86,7 @@ test('doctor --capabilities flags config models the provider does not advertise'
   const caps = {
     providers: [
       { providerInstanceId: 'antigravity', canRunChildTask: true, models: [{ id: 'gemini-4-neon' }, { id: 'gemini-3.8-flash' }] },
-      { providerInstanceId: 'claudeAgent', canRunChildTask: true, models: [{ id: 'claude-opus-5-5' }], omittedModels: 6 },
+      { providerInstanceId: 'claudeAgent', canRunChildTask: true, models: [{ id: 'claude-opus-5-6' }], omittedModels: 6 },
       { providerInstanceId: 'codex', canRunChildTask: false, constraints: ['Provider instance is disabled.'], models: [] },
     ],
   };
@@ -96,7 +96,7 @@ test('doctor --capabilities flags config models the provider does not advertise'
   const c = doc.capabilityCheck;
   assert.deepEqual(c.notAdvertised.map((m) => m.id), ['antigravity:gemini-4-argon']);
   assert.ok(c.advertised.includes('antigravity:gemini-4-neon'));
-  assert.ok(c.unverified.some((m) => m.id === 'claudeAgent:claude-sonnet-5-5' && /search/.test(m.confirm)), 'a partial list only asks for a search');
+  assert.ok(c.unverified.some((m) => m.id === 'claudeAgent:claude-sonnet-5-6' && /search/.test(m.confirm)), 'a partial list only asks for a search');
   assert.ok(c.providerUnavailable.some((m) => m.provider === 'codex'));
   assert.ok(doc.warnings.some((w) => /gemini-4-argon is in config but antigravity doesn't advertise it/.test(w)));
 
