@@ -79,8 +79,9 @@ array on stdin to `box-router observe`, one record per call, with every page of 
 
 The router keeps only link status, access, expiry and a short error; providers where `canRunChildTask` is true;
 and the canonical repo key to project ID map. A record may leave out every other field: a provider needs only
-`providerInstanceId` and `canRunChildTask`, a project only `id` and `repositoryIdentity.canonicalKey`. Never leave out
-a project, because the new list replaces the old one. Link facts are fresh for 15 minutes, provider and project facts
+`providerInstanceId` and `canRunChildTask`, a project only `id` and `repositoryIdentity.canonicalKey`. Leave out
+archived and deleted projects (`archivedAt` or `deletedAt` set) but no others, because the new list replaces the old
+one. Link facts are fresh for 15 minutes, provider and project facts
 for 24 hours (`defaults.factTtlHours`). Raise that, for example to 168, for a box whose projects and sign-ins rarely
 change: an outdated entry only makes one `delegate_task` fail, while expired facts keep work off the box. With the T3 CLI installed (observed on v0.1.x), the router reads links itself through
 `t3 environment list --json`; the CLI has no project list, so provider and project facts always come from these

@@ -32,7 +32,7 @@ For any dispatch follow the host's required tools. Use the installed `t3-swarm` 
 
 Pick the machine before the first helper goes out. When a box is set up, `start` and `check` ask the installed box skill and return its `placement`:
 
-- `observe` isn't an answer yet, because the facts about the box are too old. Make the calls in `needsObservation` yourself, pipe the replies to `box-router observe` and run `check`.
+- `observe` isn't an answer yet, because the facts about the box are too old. Make the calls in `needsObservation` yourself, pipe the replies to `box-router observe`, then run `check <id>` with the same flags.
 - `delegate`: send helpers there with `delegate_task`, as that skill describes. Native subagents always run on this machine.
 - `local`, or work that needs this machine's own apps, sign-ins, files or unpushed changes: stay here and tell the user why in one line.
 

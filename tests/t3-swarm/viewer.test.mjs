@@ -181,8 +181,14 @@ for (const mode of [
     launchdLabel = pidMeta.launchdLabel || null;
 
     // Detached from caller process tree and free of agent/session env markers
-    const ppid = Number(execFileSync('ps', ['-p', String(pid), '-o', 'ppid='], { encoding: 'utf8' }).trim());
-    assert.equal(ppid, 1);
+    const parentOf = (id) => Number(execFileSync('ps', ['-p', String(id), '-o', 'ppid='], { encoding: 'utf8' }).trim());
+    const ppid = parentOf(pid);
+    if (ppid !== 1) {
+      // Linux hands an orphan to the nearest subreaper, which is `systemd --user` in a systemd user session.
+      assert.equal(process.platform, 'linux');
+      assert.match(execFileSync('ps', ['-p', String(ppid), '-o', 'comm='], { encoding: 'utf8' }), /^systemd/);
+      assert.equal(parentOf(ppid), 1);
+    }
     const procEnv = readProcessEnv(pid);
     for (const leaked of ['T3CODE_THREAD_ID', 'T3CODE_DESKTOP_HOST_SCOPE', 'CLAUDECODE', 'CLAUDE_AGENT_SDK_VERSION', 'T3_ACP_MCP_ENDPOINT']) {
       assert.equal(procEnv.includes(leaked), false, `viewer env should not contain ${leaked}`);
