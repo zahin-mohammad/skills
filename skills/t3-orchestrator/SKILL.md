@@ -1,9 +1,10 @@
 ---
 name: t3-orchestrator
 description: >-
-  Automatically choose and adapt how top-level T3 Code tasks run. Use for substantial implementation,
-  consequential changes, releases, research with independent questions, expensive checks and backlogs,
-  including when ordinary work grows in scope. Skip quick edits, simple questions and delegated sessions.
+  Automatically choose how a top-level T3 Code task runs: how many helpers it gets and on which machine.
+  Use before sending out helpers, and for substantial implementation, consequential changes, releases,
+  research with independent questions, expensive checks and backlogs, including when ordinary work grows
+  in scope. Skip quick edits, simple questions and delegated sessions.
 ---
 
 # Choose the smallest team that can verify the outcome
@@ -29,7 +30,13 @@ Answer simple requests and handle routine local changes directly, without runnin
 
 For any dispatch follow the host's required tools. Use the installed `t3-swarm` execution skill for provider routing and full runs. Review, direct and parallel use its lightweight flow. Respect the returned worker cap, leave unnecessary slots idle and reserve time for verification. When the result calls for independent review, have a different agent check the finished work within the cap. If delegation is unavailable, self-review and disclose any missing required independent check. Never substitute a different provider for an explicit user choice.
 
-Machine placement is orthogonal to staffing (including `solo`): before running sustained heavy compute locally (3D rendering/baking, media encoding, ML, multi-core builds or tests), ask the installed box skill (`box-router advise`) whether to hand off or delegate to a remote machine; if none is installed or it recommends `local`, run here.
+Pick the machine before the first helper goes out. When a box is set up, `start` and `check` ask the installed box skill and return its `placement`:
+
+- `observe` isn't an answer yet, because the facts about the box are too old. Make the calls in `needsObservation` yourself, pipe the replies to `box-router observe` and run `check`.
+- `delegate`: send helpers there with `delegate_task`, as that skill describes. Native subagents always run on this machine.
+- `local`, or work that needs this machine's own apps, sign-ins, files or unpushed changes: stay here and tell the user why in one line.
+
+Before sustained heavy compute here (3D rendering/baking, media encoding, ML, multi-core builds or tests), `solo` included, run `box-router advise` and act on it the same way. With no box skill installed, run here.
 
 ## Adapt and record
 

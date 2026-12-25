@@ -4004,6 +4004,9 @@ ${completionChecklist}
       const workerBriefPath = path.join(REFERENCES_DIR, "worker-brief.md");
       const brief = omitBrief ? { workerBriefPath } : { workerBriefPath, workerBrief: readWorkerBrief() };
       const { picks, ...waveInfo } = wave;
+      if (flags.direct === true && !flags.place && !flags.needs && !flags.prefers && Object.keys(router().config?.machines ?? {}).length) {
+        waveInfo.placementHint = "A box is set up and this pick runs on this machine. Unless the work must stay here, check `box-router advise`, then pick again with --place auto --base <pushed branch>.";
+      }
       if (cmd === "pick-worker") {
         const { ok: _ok, ...waveRest } = waveInfo;
         const p0 = compact ? compactPick(picks[0]) : picks[0];

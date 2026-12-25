@@ -1,14 +1,14 @@
 ---
 name: t3-box-router
 description: >-
-  Choose which machine (this one or a linked T3 Code box) runs heavy or delegated work, advise on
-  handoff vs delegation, book capacity slots, and hand back the T3 target and Git handoff text. Use
-  proactively before sustained heavy local compute (3D rendering/baking such as Blender, video/media
-  encoding, ML, or multi-core builds/test suites expected to saturate CPU/GPU for more than 1–2 min)
-  or tasks needing hardware/tools this machine lacks; when the user asks to run work on another
-  machine or box; when t3-swarm asks for the user's box skill or a swarm run ledger's Boundaries
-  contain a "Box routing (t3-box-router)" policy line; or to set up the box inventory. A delegated
-  worker or child that was already placed must not route: it only follows its handoff.
+  Choose which machine T3 Code work runs on: this one or a linked box. Use before sending out the first
+  helper of a task (delegate_task, parallel workers, research or review fan-outs) and before sustained
+  heavy local compute (3D rendering or baking, video encoding, ML, multi-core builds or test suites over
+  1–2 min); when work needs hardware or tools this machine lacks; when the user asks to run work on
+  another machine or why a box isn't used; when t3-swarm asks for the user's box skill or a run ledger's
+  Boundaries contain a "Box routing (t3-box-router)" policy line; or to set up the box inventory. Covers
+  handoff or delegation, capacity slots, the T3 target and the Git handoff text. A delegated worker or
+  child was already placed and must not route: it only follows its handoff.
 ---
 
 # t3-box-router — Machine Placement
@@ -16,7 +16,7 @@ description: >-
 `t3-swarm` (or you) chooses the provider and model; this skill chooses the **machine** and tracks capacity slots. Machines are `local`, `always-on`, `on-demand`, or `ephemeral` ([references/setup.md](references/setup.md#machine-kinds)); the router only runs user-configured hooks, never provisions cloud machines itself.
 
 > **ROLE GUARD (READ FIRST):**
-> - **Worker / delegated child** (`[SWARM ROLE: WORKER]` or any task delegated to you): already placed. Follow only your handoff (fetch `origin`, create worktree, push branch, report `branch@sha`). Never run router commands or delegate. Stop reading here.
+> - **Worker / delegated child** (`[SWARM ROLE: WORKER]` or any task delegated to you): already placed. If your task names a machine, you are already on it. Follow only your handoff (fetch `origin`, create worktree, push branch, report `branch@sha`). Never run router commands or delegate. Stop reading here.
 > - **Swarm Lead** (`[SWARM ROLE: LEAD]`): follow only the `Box routing (t3-box-router)` policy block in your ledger's Boundaries.
 > - **Coordinator / top-level agent:** everything below.
 
@@ -30,11 +30,18 @@ Run `box-router doctor` (or `box-router status` / `list` to inspect live slots, 
 - **Manual fallback (`needsObservation`):** only when neither `t3` nor the ACP bridge is available, call **only** the listed tools (`t3_environment_links`, `orchestrator_capabilities`, `t3_project_list`, following `nextCursor`) and pipe them to `box-router observe` (`pages: [...]`, `result: {...}`, or a single record object are all accepted).
 - **Machine profiles:** `place`, `acquire`, and `list`/`status` report `unprofiledBoxes`. Probe new/stale boxes asynchronously ([references/probe.md](references/probe.md)); never block placement on probing.
 
-## Heavy local work (advise first)
+## Check the box first (`advise`)
 
-Before running sustained heavy compute locally (including in a `solo` thread), run `box-router advise [--needs <tags>] [--prefers <tags>] [--iterative]`. It writes no state and books no slot.
-- `configured: false` or `recommend: "local"` → continue locally (never start setup unasked). If `higherTierSkipped` lists a `no_project` box, see [references/heavy.md](references/heavy.md#missing-project-bootstrap-no_project).
-- `recommend: "handoff"` (`--iterative`) → resolve any `dirty_tree`/`unpushed` blockers, then hand off with `t3_thread_handoff` (no router slot booked). `recommend: "delegate"` → place & delegate below. Full workflow: [references/heavy.md](references/heavy.md).
+Before the first helper of a task goes out, and before sustained heavy compute here (even in a `solo` thread), run `box-router advise [--needs <tags>] [--prefers <tags>] [--iterative]` from the repo checkout. It writes no state and books no slot. `t3-orchestrator`'s `route.mjs start` already runs it when it recommends helpers: read its `placement`.
+
+| `recommend` | Do this |
+| --- | --- |
+| `observe` | **Not an answer yet:** the facts about a box are too old. Make the calls in `needsObservation` yourself, pipe the replies to `box-router observe` ([format](references/setup.md#observation-records)) and run `advise` again. |
+| `delegate` | Place and delegate below, one slot per helper. `dirty_tree` and `unpushed` matter only to a helper that needs those changes. Place any other with `--base <default branch>`, plus `--read-only` when it only reads or researches. |
+| `handoff` | (`--iterative`) Resolve the blockers, then `t3_thread_handoff`. No router slot is booked. |
+| `local` | Stay here and **tell the user why in one line** (`next`, `blockers` or `higherTierSkipped` says it). With `configured: false` no box is set up: say nothing and never start setup unasked. For `no_project`, see [references/heavy.md](references/heavy.md#missing-project-bootstrap-no_project). |
+
+Some work stays here whatever `advise` says: anything that needs this machine's own apps, sign-ins or files (Xcode, simulators, a signed-in browser), or changes you can't push. Tell the user that too. Native subagents (Claude `Agent`, Codex `spawn_agent`) always run on this machine, so send a box its helpers with `delegate_task`. Full workflow: [references/heavy.md](references/heavy.md).
 
 ## Standalone: place → delegate → done
 

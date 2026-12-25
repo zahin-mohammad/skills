@@ -186,6 +186,10 @@ test('Mode 1 --direct placement is opt-in, requires --base, uses real refs, and 
   assert.equal(plain.placement, undefined);
   assert.equal(plain.placedBy, undefined);
   assert.equal(routerSlots(f).length, 0);
+  // It does say that a box exists, unless the caller already chose this machine.
+  assert.match(plain.placementHint, /box-router advise/);
+  assert.match(f.swOk('pick-workers', 'balanced', '--direct', '--read-only', '--compact').placementHint, /--place auto --base/);
+  assert.equal(f.swOk('pick-worker', 'balanced', '--direct', '--place', 'local').placementHint, undefined);
 
   // Forgetting --run without --direct still errors with "No run found", not direct --base.
   const noRun = f.sw('pick-worker', 'balanced', '--place', 'box', '--exclude', NOT_ON_BOX);
@@ -201,6 +205,7 @@ test('Mode 1 --direct placement is opt-in, requires --base, uses real refs, and 
   // Opt-in with --place box --base main places remotely without --run and with concrete refs.
   const pick1 = f.swOk('pick-worker', 'balanced', '--direct', '--place', 'box', '--base', 'main', '--exclude', NOT_ON_BOX);
   assert.equal(pick1.placedBy, 't3-box-router');
+  assert.equal(pick1.placementHint, undefined);
   assert.equal(pick1.placement.environment, 'home-box');
   assert.equal(pick1.placement.remote, true);
   assert.equal(pick1.target.environmentId, 'env-home');

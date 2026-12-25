@@ -46,15 +46,50 @@ test('soft budgets scale with scope, shrink waves, and stop optional dispatch', 
 function cli(t) {
   const f = fixture(t, { git: false });
   fs.writeFileSync(path.join(f.swarmHome, 'config.json'), JSON.stringify({ defaults: { maxParallelWorkers: 2 } }));
-  const env = { ...process.env, T3CODE_HOME: f.swarmHome, T3_SWARM_HOME: f.swarmHome, T3CODE_THREAD_ID: 'parent' };
+  const env = { ...process.env, T3CODE_HOME: f.swarmHome, T3_SWARM_HOME: f.swarmHome, T3_BOXES_HOME: f.boxes, T3CODE_THREAD_ID: 'parent' };
   function run(...args) {
     const p = spawnSync(process.execPath, [route, ...args], { env, encoding: 'utf8' });
     const result = JSON.parse(p.stdout);
     assert.equal(p.status, result.ok ? 0 : 1, p.stderr);
     return result;
   }
-  return { home: f.swarmHome, env, run };
+  return { home: f.swarmHome, boxes: f.boxes, env, run };
 }
+
+test('start and check say where helpers should run, and only when a box is set up and helpers are recommended', t => {
+  const { home, boxes, run } = cli(t);
+  assert.equal('placement' in run('start', '--ready', '2'), false);
+
+  // A stub router that records each call. Its advice changes between the first call and the second.
+  const router = path.join(boxes, 'router.mjs'), calls = path.join(boxes, 'calls');
+  fs.writeFileSync(router, `import fs from 'node:fs';
+    const first = !fs.existsSync(${JSON.stringify(calls)});
+    fs.appendFileSync(${JSON.stringify(calls)}, process.argv.slice(2).join(' ') + '\\n');
+    console.log(JSON.stringify(first
+      ? { ok: true, recommend: 'observe', ready: false, machine: { label: 'local' }, candidate: { label: 'home-box' }, needsObservation: { calls: [] }, next: 'refresh' }
+      : { ok: true, recommend: 'delegate', ready: true, machine: { label: 'home-box', tags: [] }, blockers: [], next: 'place' }));`);
+  const setUp = config => fs.writeFileSync(path.join(boxes, 'config.json'), JSON.stringify(config));
+  setUp({ machines: {}, scriptPath: router });
+  assert.equal('placement' in run('start', '--ready', '2'), false);
+  setUp({ machines: { 'home-box': {} }, scriptPath: router });
+  assert.equal('placement' in run('start'), false);
+  assert.equal('placement' in run('plan', '--ready', '2'), false);
+  assert.equal(fs.existsSync(calls), false);
+
+  const start = run('start', '--ready', '2');
+  assert.deepEqual(start.placement, { recommend: 'observe', ready: false, machine: 'home-box', needsObservation: { calls: [] }, next: 'refresh' });
+  assert.deepEqual(run('check', start.id, '--ready', '2').placement, { recommend: 'delegate', ready: true, machine: 'home-box', blockers: [], next: 'place' });
+  assert.equal(fs.readFileSync(calls, 'utf8'), 'advise\nadvise\n');
+  const saved = JSON.parse(fs.readFileSync(path.join(home, 'decisions', start.id + '.json'), 'utf8'));
+  assert.deepEqual(saved.routes.map(r => r.placement), [{ recommend: 'observe', machine: 'home-box' }, { recommend: 'delegate', machine: 'home-box' }]);
+
+  // A router that fails never blocks staffing, but the question stays open.
+  fs.writeFileSync(router, 'process.exit(1)');
+  const broken = run('start', '--ready', '2');
+  assert.equal(broken.strategy, 'parallel');
+  assert.equal(broken.placement.recommend, 'unknown');
+  assert.match(broken.placement.next, /box-router advise/);
+});
 
 test('planning has no side effects, scope changes reuse one decision and only verified work counts', t => {
   const { home, env, run } = cli(t);

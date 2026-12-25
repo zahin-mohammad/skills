@@ -73,7 +73,7 @@ export const COMMANDS = {
     flags: ["needs", "prefers", "provider", "place", "iterative"],
     positionals: [0, 0],
     usage: "advise [--needs a,b] [--prefers a,b] [--provider <id>] [--place local|box|<label>] [--iterative]",
-    summary: "Non-booking placement check for heavy or delegated work. Recommends local, delegate, or handoff (with --iterative), reports git and machine blockers with fixes, and writes no state.",
+    summary: "Non-booking placement check for heavy or delegated work. Recommends local, delegate, handoff (with --iterative), or observe when a box's facts are too old to answer; reports git and machine blockers with fixes, and writes no state.",
   },
   done: {
     flags: ["slot", "outcome", "min-cooldown"],

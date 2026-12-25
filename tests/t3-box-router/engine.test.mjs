@@ -91,7 +91,7 @@ describe('place: single placement', () => {
     assert.deepEqual(result.placement.skipped, [{ label: 'local', reason: 'Missing required tag linux.' }]);
     assert.equal(
       result.briefAddendum,
-      'Run on home-box. In its project checkout, run git fetch origin && git worktree add ~/work/feat-x -b feat-x origin/main. Work there, then push your branch to origin. '
+      "You are already running on home-box: this task was started there, so run every command directly and don't connect to another machine. In the project checkout, run git fetch origin && git worktree add ~/work/feat-x -b feat-x origin/main. Work there, then push your branch to origin. "
         + "Shell note: the box's login shell may be zsh, where $COMMIT:refs/heads/... applies zsh's :r modifier; write ${COMMIT}:refs/heads/... or run git pushes under bash -c.",
     );
     assert.deepEqual(state.slots.s1, {
@@ -108,7 +108,7 @@ describe('place: single placement', () => {
     assert.equal('providers' in result.placement, false);
     assert.equal(result.placement.why, 'Local provides ios-sim and has a free slot.');
     assert.deepEqual(result.placement.skipped, [{ label: 'home-box', reason: 'Missing required tag ios-sim.' }]);
-    assert.equal(result.briefAddendum, "Run on the caller's machine. Use the caller's local checkout instructions.");
+    assert.equal(result.briefAddendum, "You are already on the caller's machine. Use the caller's local checkout instructions.");
   });
 
   test('lower tier reported as skipped by priority', () => {
@@ -194,7 +194,7 @@ describe('place: batches, priority, load', () => {
     const { result } = run('place', { state, options: { run: 'r1', readOnly: true } });
     assert.equal(
       result.briefAddendum,
-      'Run on home-box. Read-only task: in its project checkout, run git fetch origin && git worktree add --detach ~/work/r1--ro-s1 origin/swarm/r1. Do not create or push a branch. Return your findings in your final message.',
+      "You are already running on home-box: this task was started there, so run every command directly and don't connect to another machine. Read-only task: in the project checkout, run git fetch origin && git worktree add --detach ~/work/r1--ro-s1 origin/swarm/r1. Do not create or push a branch. Return your findings in your final message.",
     );
     const plain = run('place', { options: { readOnly: true, base: 'main' } });
     assert.match(plain.result.briefAddendum, /git worktree add --detach ~\/work\/ro-s1 origin\/main\. Do not create or push a branch\./);

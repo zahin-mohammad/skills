@@ -734,17 +734,19 @@ function runRefProblem(options) {
 }
 
 function briefFor(machine, options, repoRules, multi, slotId) {
-  if (!machine.remote) return "Run on the caller's machine. Use the caller's local checkout instructions.";
+  if (!machine.remote) return "You are already on the caller's machine. Use the caller's local checkout instructions.";
+  // The task starts on the box. A brief that said "Run on <label>" made a small model look for that machine.
+  const here = `You are already running on ${machine.label}: this task was started there, so run every command directly and don't connect to another machine.`;
   const { base, worker } = briefRefs(options, multi, slotId);
   const root = String(machine.worktreeRoot ?? '~/work').replace(/\/+$/, '');
   if (worker == null) {
     const dir = options.run != null ? `${options.run}--ro-${String(slotId).slice(0, 12)}` : `ro-${String(slotId).slice(0, 12)}`;
-    return `Run on ${machine.label}. Read-only task: in its project checkout, run git fetch origin && git worktree add --detach ${root}/${dir} origin/${base}. Do not create or push a branch. Return your findings in your final message.`;
+    return `${here} Read-only task: in the project checkout, run git fetch origin && git worktree add --detach ${root}/${dir} origin/${base}. Do not create or push a branch. Return your findings in your final message.`;
   }
   if (repoRules.worktreeCommand) {
-    return `Run on ${machine.label}. In its project checkout, run git fetch origin, then create your worktree for branch ${worker} from origin/${base} with the repo's trusted worktree command ${repoRules.worktreeCommand}. Work there, then push your branch to origin. ${SHELL_NOTE}`;
+    return `${here} In the project checkout, run git fetch origin, then create your worktree for branch ${worker} from origin/${base} with the repo's trusted worktree command ${repoRules.worktreeCommand}. Work there, then push your branch to origin. ${SHELL_NOTE}`;
   }
-  return `Run on ${machine.label}. In its project checkout, run git fetch origin && git worktree add ${root}/${worker} -b ${worker} origin/${base}. Work there, then push your branch to origin. ${SHELL_NOTE}`;
+  return `${here} In the project checkout, run git fetch origin && git worktree add ${root}/${worker} -b ${worker} origin/${base}. Work there, then push your branch to origin. ${SHELL_NOTE}`;
 }
 
 function decidePlace(config, state, options, repo, now, newId) {
@@ -843,6 +845,9 @@ function decidePlace(config, state, options, repo, now, newId) {
 // ---------------------------------------------------------------------------------------------------------------
 // advise (non-booking placement & handoff recommendation)
 
+const UNRELATED_CHANGES =
+  "If the helper doesn't need these changes, place it now with --base <default branch>, plus --read-only when it only reads or researches.";
+
 function decideAdvise(config, state, options, repo, now) {
   const req = resolveRequest('place', config, options, repo);
   if (req.error) return { state, result: fail(req.error) };
@@ -890,7 +895,8 @@ function decideAdvise(config, state, options, repo, now) {
       state,
       result: {
         ok: true,
-        recommend: 'local',
+        // Not 'local': callers read that as "carry on here", and a box with old facts was then never used.
+        recommend: 'observe',
         ready: false,
         action: 'observe_then_retry',
         machine: { label: 'local', remote: false },
@@ -907,7 +913,7 @@ function decideAdvise(config, state, options, repo, now) {
         ],
         needsObservation: { calls: mergeCalls([ev.calls]), observe: OBSERVE_COMMAND },
         ...(git ? { git } : {}),
-        next: `Refresh observations for ${m.label} (${OBSERVE_COMMAND}) and re-run advise, or continue locally.`,
+        next: `This is not an answer yet: ${m.label} may be free. Make the calls in needsObservation, pipe the replies to ${OBSERVE_COMMAND}, then run advise again.`,
       },
     };
   }
@@ -954,7 +960,7 @@ function decideAdvise(config, state, options, repo, now) {
           : 'Working tree has uncommitted changes that a remote checkout on origin will not see.',
         fix: iterative
           ? 'Commit and push local changes before t3_thread_handoff, or stay local until ready to hand off.'
-          : 'Commit and push local changes (or use a configured handoff hook) before delegating to the box.',
+          : `Commit and push local changes (or use a configured handoff hook) before delegating to the box. ${UNRELATED_CHANGES}`,
       });
     }
     if (git?.unpushed) {
@@ -965,7 +971,7 @@ function decideAdvise(config, state, options, repo, now) {
           : git.upstream === false
             ? 'Current branch has no pushed ref on origin.'
             : `Current branch has ${git.ahead ?? 'unpushed'} commit(s) not pushed to origin.`,
-        fix: 'Push the current branch to origin before delegating or handing off.',
+        fix: iterative ? 'Push the current branch to origin before handing off.' : `Push the current branch to origin before delegating. ${UNRELATED_CHANGES}`,
       });
     }
     const recommend = iterative ? 'handoff' : 'delegate';
@@ -980,7 +986,7 @@ function decideAdvise(config, state, options, repo, now) {
         : `Resolve blockers (commit & push) before t3_thread_handoff to ${machine.label}, or stay local for this turn.`
       : ready
         ? `Book a slot with \`${placeCmd}\` and delegate_task to ${machine.label} (or \`swarm pick-worker --direct --place ${machine.label}${needsFlag}${baseFlag}\`).`
-        : `Resolve blockers (commit & push) before booking ${machine.label} with \`${placeCmd}\`.`;
+        : `Resolve blockers (commit & push) before booking ${machine.label} with \`${placeCmd}\`. ${UNRELATED_CHANGES}`;
     return {
       state,
       result: {

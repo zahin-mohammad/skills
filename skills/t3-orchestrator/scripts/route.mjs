@@ -1,7 +1,9 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import { randomBytes, createHash } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { decide } from './policy.mjs';
 import { usage } from './usage.mjs';
@@ -18,6 +20,24 @@ function cap() {
     const config = JSON.parse(fs.readFileSync(path.join(home, 'config.json'), 'utf8'));
     return config.defaults?.maxParallelWorkers ?? 4;
   } catch { return 4; }
+}
+
+// The box router's advice on where helpers should run, or null when no box is set up. It books nothing.
+function placement() {
+  const boxes = process.env.T3_BOXES_HOME || path.join(os.homedir(), '.t3', 'boxes');
+  let config;
+  try { config = JSON.parse(fs.readFileSync(path.join(boxes, 'config.json'), 'utf8')); } catch { return null; }
+  if (!Object.keys(config?.machines ?? {}).length) return null;
+  const sibling = fileURLToPath(new URL('../../t3-box-router/scripts/box-router.mjs', import.meta.url));
+  const script = [config.scriptPath, sibling].find(file => typeof file === 'string' && path.isAbsolute(file) && fs.existsSync(file));
+  if (!script) return null;
+  try {
+    const { recommend, ready, machine, candidate, blockers, higherTierSkipped, needsObservation, next } = JSON.parse(execFileSync(
+      process.execPath, [script, 'advise'], { encoding: 'utf8', timeout: 30_000, stdio: ['ignore', 'pipe', 'ignore'] }));
+    return { recommend, ready, machine: (candidate ?? machine)?.label, blockers, higherTierSkipped, needsObservation, next };
+  } catch {
+    return { recommend: 'unknown', next: 'Run box-router advise before the first helper goes out.' };
+  }
 }
 
 async function main() {
@@ -48,6 +68,7 @@ async function main() {
   if (!Number.isSafeInteger(retries) || retries < state.retries) throw new Error('Expected cumulative retry count');
   if (cmd === 'refresh' && v.retries !== undefined) throw new Error('Cannot change retries on refresh');
   state.retries = retries;
+  let where = null;
   if (id) {
     const end = state.endMs ?? now;
     const snapshot = await usage(state.startMs, end);
@@ -70,7 +91,8 @@ async function main() {
     });
     if (cmd === 'plan') return route;
     state.tokenBudget = route.tokenBudget;
-    state.routes.push({ at: now, ...route });
+    if (route.workers) where = placement();
+    state.routes.push({ at: now, ...route, ...(where ? { placement: { recommend: where.recommend, machine: where.machine } } : {}) });
   }
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   // The exclusive pending file serializes the compare-and-rename. A check that
@@ -91,7 +113,7 @@ async function main() {
     fs.rmSync(pending, { force: true });
     throw err;
   }
-  return { id: workId, ...state.routes.at(-1), retries, elapsedMs: state.elapsedMs,
+  return { id: workId, ...state.routes.at(-1), ...(where ? { placement: where } : {}), retries, elapsedMs: state.elapsedMs,
     remaining: Math.max(0, state.tokenBudget - (state.usage?.tokens ?? 0)),
     usage: state.usage, outcome: state.outcome, accepted: state.accepted };
 }

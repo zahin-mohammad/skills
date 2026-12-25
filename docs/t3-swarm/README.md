@@ -54,6 +54,13 @@ a Lead when the policy calls for them and the host allows it. Do not ask me to s
 explicit choices and existing permissions. Delegated agents and status checks follow their briefs only.
 ```
 
+With a linked box, also add this. A session that sends out helpers without opening a skill then still checks:
+
+```markdown
+Before the first helper goes out or heavy compute starts, use t3-box-router to check whether a linked box
+should run it. Tell me in one line when the work stays on this machine, and why.
+```
+
 ### Budgets and measurement
 
 The agent runs `node skills/t3-orchestrator/scripts/route.mjs` with one of the following commands. The script recommends staffing and records outcomes. The agent dispatches through T3 using the existing provider picker, including its quota checks and historical weight decay.
@@ -68,6 +75,7 @@ node skills/t3-orchestrator/scripts/route.mjs finish "$id" verified --retries 0
 ```
 
 - `--ready` defaults to one. `--coupled` collapses dependent work into one track. `--size small|medium|large` sets an initial soft allowance of 150K, 500K or 1.5M tokens per independent track. Medium is the default. These are tunable planning estimates, including cache writes and output, excluding cache reads. Use `--budget` to replace the total. A worker needs at least 100K remaining per slot. The agent must still observe actual user limits.
+- With a box set up in `t3-box-router`, `start` and `check` also run its `advise` when they recommend helpers, and return the answer as `placement`. It books nothing and never blocks staffing.
 - `--capacity` can reduce the configured worker cap. `--single-bucket` avoids a separate Lead. `--offload` identifies a bounded assignment that benefits from a worker. `--integration` and `--unattended` identify work that needs dedicated management. Use `--solo` to suppress dispatch. `check` takes current routing flags and keeps the original budget by default.
 - Each tracked task has a private file in `~/.t3/swarm/decisions/` (or under `T3_SWARM_HOME`). It stores recommendations, elapsed time, usage snapshots, a thread hash, cumulative worker replacements supplied by the agent, and the agent's outcome. Only `verified` counts as accepted against the task checks. `blocked` and `cancelled` remain distinct. No prompt or diff is stored.
 - On Node 22.13+ with `node:sqlite`, T3's local state and v18 usage cache provide a best-effort estimate for the current thread and local descendants in the tracked time window. When the index is missing or behind, the script reads usage counters in matching local Claude and Codex session files. Provider retries are counted separately from worker replacements. Pricing uses local per-model list rates when available. Unknown prices are null. Remote workers, unsupported models, missing data and delayed indexing can undercount usage. `refresh "$id"` in the original thread rereads a closed window without extending it. A local snapshot is never a billing guarantee. Routing still works without accounting on Node 18+.

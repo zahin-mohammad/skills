@@ -4,6 +4,8 @@ Pick the machine a [T3 Code](https://t3.codes) task runs on: this one, or one of
 `t3-swarm` (or the agent itself) still picks the provider and model; the router picks the machine, books a
 short-lived slot there, explains why, and returns the T3 target plus the Git handoff text for the worker.
 
+- **First, `advise`:** before the first helper of a task and before heavy local work, it says whether a box should run
+  it. It books nothing. `observe` means its facts about a box are too old to answer, so refresh them and ask again.
 - **Standalone** from any T3 harness: `place` → `delegate_task` → `done`.
 - **With t3-swarm** as the user's "box skill", using today's swarm commands (Level 0): `acquire`, `observe`,
   `register-payload`, `policy-line`, `release`, `keep-alive`.
@@ -18,7 +20,7 @@ rationale and evidence: [SPEC.md](SPEC.md) (historical; the references below des
 | Local, always-on, on-demand and ephemeral machines with stable T3 environment IDs | Cloud provisioning, spend, pricing |
 | Hard `--needs`, soft `--prefers`, strict priority tiers, `maxConcurrent` slots, exclusive tags; ephemeral ranks last | Weights, affinity, per-repo priorities or caps |
 | Fixed 30-minute cooldown, `recovering` limited to one slot | Growing backoff |
-| Cached T3 facts with expiry (links 15 min, providers and projects 24 h) | Reading T3's private files or databases |
+| Cached T3 facts with expiry (links 15 min; providers and projects 24 h, or `factTtlHours`) | Reading T3's private files or databases |
 | Hardware and toolchain profiles from a read-only probe, applied automatically | Credential detection (owner attestations only) |
 | User-owned `bringUp`, `tearDown`, `keepAlive`, `handoff` and `fetch` hooks; teardown only for boxes the run started | Hooks the router writes, link renewal, repo override file |
 | Git handoff through `origin` with per-task worktrees; user-owned handoff and fetch hooks for uncommitted work | Snapshots the router makes itself, SSH fetch, artifact pull |

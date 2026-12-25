@@ -160,7 +160,7 @@ describe("engine advise & higherTierSkipped", () => {
       repo: "github.com/owner/repo",
       now: NOW,
     }).result;
-    assert.equal(pendingTop.recommend, "local");
+    assert.equal(pendingTop.recommend, "observe");
     assert.equal(pendingTop.ready, false);
     assert.equal(pendingTop.machine.label, "local");
     assert.equal(pendingTop.candidate.label, "top-box");
@@ -168,7 +168,7 @@ describe("engine advise & higherTierSkipped", () => {
     assert.equal(pendingTop.blockers[0].code, "needs_observation");
   });
 
-  test("advise reports needs_observation when higher-priority box facts are missing", () => {
+  test("a box with missing or outdated facts is never answered with local, which callers read as carry on here", () => {
     const out = decide("advise", {
       config: mkConfig(),
       state: mkState({}),
@@ -177,10 +177,22 @@ describe("engine advise & higherTierSkipped", () => {
       now: NOW,
     }).result;
     assert.equal(out.ok, true);
-    assert.equal(out.recommend, "local");
+    assert.equal(out.recommend, "observe");
     assert.equal(out.ready, false);
     assert.equal(out.blockers[0].code, "needs_observation");
     assert.ok(out.needsObservation.calls.length >= 1);
+
+    // The day after the last refresh: the link is still read automatically, the project and provider lists are not.
+    const nextDay = NOW + 25 * HOUR;
+    const old = mkState();
+    old.observations["render-box"].link = { observedAt: iso(nextDay - MIN), validUntil: iso(nextDay + 14 * MIN), value: { status: "reachable", access: "full-access", expiresAt: iso(nextDay + 72 * HOUR), lastError: null } };
+    const ask = (config) => decide("advise", { config, state: old, options: {}, repo: "github.com/owner/repo", now: nextDay }).result;
+    const expired = ask(mkConfig());
+    assert.equal(expired.recommend, "observe");
+    assert.equal(expired.candidate.label, "render-box");
+    assert.deepEqual(expired.needsObservation.calls.map((c) => c.tool), ["orchestrator_capabilities", "t3_project_list"]);
+    assert.match(expired.next, /not an answer yet/);
+    assert.doesNotMatch(expired.next, /continue locally/);
   });
 });
 
@@ -346,6 +358,7 @@ describe("CLI box-router advise", () => {
     assert.equal(unpushed.recommend, "delegate");
     assert.equal(unpushed.ready, false);
     assert.deepEqual(unpushed.blockers.map((b) => b.code), ["unpushed"]);
+    assert.match(unpushed.next, /doesn't need these changes, place it now with --base <default branch>/);
     assert.equal(fs.readFileSync(path.join(home, "state.json"), "utf8"), stateContent, "state.json remains untouched");
   });
 });
